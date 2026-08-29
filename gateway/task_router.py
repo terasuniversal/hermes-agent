@@ -314,6 +314,44 @@ def _approval_status_for_persistence(status: "TaskApprovalStatus") -> str:
     return status.value
 
 
+def _route_from_row(row: dict) -> Optional["TaskRoute"]:
+    """Reconstruct a :class:`TaskRoute` from a durable ``task_persistence``
+    row. Shared by ``load_from_persistence``, ``list_for_session``, and
+    ``resolve_for_callback`` so all three durable-read paths stay in sync.
+
+    Returns ``None`` (and logs) for a malformed row rather than raising —
+    callers treat that the same as "not found".
+    """
+    try:
+        return TaskRoute(
+            task_id=row["task_id"],
+            session_key=row["session_key"],
+            chat_id=row["chat_id"],
+            thread_id=row["message_thread_id"] or "",
+            user_id=row.get("user_id") or "",
+            request_text=row["request_text"],
+            risk=RiskLevel(row["risk_level"]),
+            agent=AgentSelection(
+                provider=row["selected_provider"], model=row["selected_model"]
+            ),
+            status=TaskApprovalStatus(row["approval_status"]),
+            created_at=row["created_at"],
+            decided_at=row.get("approved_at") or row.get("rejected_at"),
+            decided_by=row.get("decided_by"),
+            executed_at=row.get("executed_at"),
+            execution_status=row["execution_status"],
+            prompt_sent=bool(row.get("prompt_sent")),
+            dedupe_key=row.get("dedupe_key"),
+            execution_claim_token=row.get("execution_claim_token"),
+        )
+    except (ValueError, KeyError):
+        logger.error(
+            "task_persistence: skipping malformed row for task %s",
+            row.get("task_id", "?"), exc_info=True,
+        )
+        return None
+
+
 class TaskApprovalRegistry:
     """Thread-safe registry for task risk-routing + approval state.
 
@@ -417,17 +455,49 @@ class TaskApprovalRegistry:
         approval. This is the sole authorization + atomic-consume point for
         the approval decision itself (execution is gated separately by
         :meth:`consume_for_execution`).
+
+        If the task is not present in this process's in-memory registry
+        (e.g. it was created by a different process, or this process
+        restarted without ever loading it), falls back to the durable
+        ``task_persistence.approve_task`` compare-and-set — the identical
+        PENDING-only guarantee, enforced in the database rather than in
+        memory — and, on success, hydrates the in-memory registry from the
+        now-updated durable row so subsequent calls in this process see it.
         """
         with self._lock:
             route = self._tasks.get(task_id)
-            if route is None or route.status != TaskApprovalStatus.PENDING:
-                return None
-            route.status = TaskApprovalStatus.APPROVED
-            route.decided_at = time.time()
-            route.decided_by = decided_by
-        _audit("approved", route)
-        _persist(route)
-        return _copy(route)
+            if route is not None:
+                if route.status != TaskApprovalStatus.PENDING:
+                    return None
+                route.status = TaskApprovalStatus.APPROVED
+                route.decided_at = time.time()
+                route.decided_by = decided_by
+                snapshot = _copy(route)
+                in_memory = True
+            else:
+                in_memory = False
+
+        if in_memory:
+            _audit("approved", snapshot)
+            _persist(snapshot)
+            return snapshot
+
+        return self._approve_durable_only(task_id, decided_by)
+
+    def _approve_durable_only(self, task_id: str, decided_by: str) -> Optional[TaskRoute]:
+        try:
+            from gateway.task_persistence import approve_task as _durable_approve
+
+            ok = _durable_approve(task_id, decided_by=decided_by)
+        except Exception:
+            logger.error(
+                "task_persistence: durable approve_task failed for task %s",
+                task_id, exc_info=True,
+            )
+            return None
+        if not ok:
+            return None
+        return self._hydrate_from_durable_row(task_id)
 
     def reject(self, task_id: str, decided_by: str) -> Optional[TaskRoute]:
         """Atomically verify PENDING and transition to REJECTED.
@@ -436,18 +506,72 @@ class TaskApprovalRegistry:
         task can never later be approved or executed — :meth:`approve` and
         :meth:`consume_for_execution` both require the prior state
         (PENDING / APPROVED respectively), which REJECTED never satisfies.
+
+        Falls back to the durable ``task_persistence.reject_task``
+        compare-and-set when the task is absent from this process's
+        in-memory registry, mirroring :meth:`approve`'s durable-only path.
         """
         with self._lock:
             route = self._tasks.get(task_id)
-            if route is None or route.status != TaskApprovalStatus.PENDING:
-                return None
-            route.status = TaskApprovalStatus.REJECTED
-            route.decided_at = time.time()
-            route.decided_by = decided_by
-            route.execution_status = "rejected"
-        _audit("rejected", route)
-        _persist(route)
-        return _copy(route)
+            if route is not None:
+                if route.status != TaskApprovalStatus.PENDING:
+                    return None
+                route.status = TaskApprovalStatus.REJECTED
+                route.decided_at = time.time()
+                route.decided_by = decided_by
+                route.execution_status = "rejected"
+                snapshot = _copy(route)
+                in_memory = True
+            else:
+                in_memory = False
+
+        if in_memory:
+            _audit("rejected", snapshot)
+            _persist(snapshot)
+            return snapshot
+
+        try:
+            from gateway.task_persistence import reject_task as _durable_reject
+
+            ok = _durable_reject(task_id, decided_by=decided_by)
+        except Exception:
+            logger.error(
+                "task_persistence: durable reject_task failed for task %s",
+                task_id, exc_info=True,
+            )
+            return None
+        if not ok:
+            return None
+        return self._hydrate_from_durable_row(task_id)
+
+    def _hydrate_from_durable_row(self, task_id: str) -> Optional[TaskRoute]:
+        """Re-read a task's row after a durable-only mutation and load it
+        into this process's in-memory registry, so later calls in the same
+        process (e.g. the follow-up ``consume_for_execution`` after an
+        Approve) see consistent state without a second DB round trip.
+        """
+        try:
+            from gateway.task_persistence import get_task_row
+
+            row = get_task_row(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: failed to re-read task %s after a "
+                "durable-only mutation", task_id, exc_info=True,
+            )
+            return None
+        if row is None:
+            return None
+        route = _route_from_row(row)
+        if route is None:
+            return None
+        with self._lock:
+            self._tasks[route.task_id] = route
+            if route.dedupe_key:
+                self._dedupe[route.dedupe_key] = route.task_id
+            snapshot = _copy(route)
+        _audit(route.status.value, snapshot)
+        return snapshot
 
     def consume_for_execution(self, task_id: str) -> Optional[TaskRoute]:
         """Atomically verify APPROVED and transition to EXECUTING.
@@ -589,22 +713,27 @@ class TaskApprovalRegistry:
         """
         with self._lock:
             route = self._tasks.get(task_id)
-            if route is None:
-                return None
-            eligible = route.status == TaskApprovalStatus.PENDING or (
-                route.status == TaskApprovalStatus.APPROVED
-                and route.execution_status in (
-                    "not_started", "blocked_by_provider_limit", "recovery_required",
+            if route is not None:
+                eligible = route.status == TaskApprovalStatus.PENDING or (
+                    route.status == TaskApprovalStatus.APPROVED
+                    and route.execution_status in (
+                        "not_started", "blocked_by_provider_limit", "recovery_required",
+                    )
                 )
-            )
-            if not eligible:
-                return None
-            previous_status = route.status
-            previous_execution_status = route.execution_status
-            route.status = TaskApprovalStatus.CANCELLED
-            route.execution_status = "cancelled"
-            route.execution_claim_token = None
-            snapshot = _copy(route)
+                if not eligible:
+                    return None
+                previous_status = route.status
+                previous_execution_status = route.execution_status
+                route.status = TaskApprovalStatus.CANCELLED
+                route.execution_status = "cancelled"
+                route.execution_claim_token = None
+                snapshot = _copy(route)
+                in_memory = True
+            else:
+                in_memory = False
+
+        if not in_memory:
+            return self._cancel_durable_only(task_id)
 
         try:
             from gateway.task_persistence import cancel_task as _durable_cancel
@@ -629,6 +758,26 @@ class TaskApprovalRegistry:
         _audit("cancelled", snapshot)
         return snapshot
 
+    def _cancel_durable_only(self, task_id: str) -> Optional[TaskRoute]:
+        """Durable-only cancel path for a task absent from this process's
+        in-memory registry (see :meth:`cancel`'s docstring). The eligibility
+        check lives entirely in ``task_persistence.cancel_task``'s WHERE
+        clause; on success the row is hydrated into memory as CANCELLED.
+        """
+        try:
+            from gateway.task_persistence import cancel_task as _durable_cancel
+
+            ok = _durable_cancel(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: durable cancel_task failed for task %s",
+                task_id, exc_info=True,
+            )
+            return None
+        if not ok:
+            return None
+        return self._hydrate_from_durable_row(task_id)
+
     def resume(self, task_id: str) -> Optional[TaskRoute]:
         """Explicitly resume a BLOCKED_BY_PROVIDER_LIMIT or
         RECOVERY_REQUIRED task — never automatic, always a distinct user
@@ -642,16 +791,21 @@ class TaskApprovalRegistry:
         ``consume_for_execution``); returns ``None`` if the durable CAS
         finds the row no longer eligible (already resumed by a duplicate
         tap, already cancelled, etc.).
+
+        Works whether or not the task is present in this process's
+        in-memory registry: the eligibility check that matters is the
+        durable ``task_persistence.resume_task`` compare-and-set below, not
+        the in-memory pre-check, which is only a cheap early-exit when we
+        already have a stale-but-usually-accurate copy in memory.
         """
         with self._lock:
             route = self._tasks.get(task_id)
-            if route is None:
-                return None
-            eligible = route.status == TaskApprovalStatus.APPROVED and (
-                route.execution_status in ("blocked_by_provider_limit", "recovery_required")
-            )
-            if not eligible:
-                return None
+            if route is not None:
+                eligible = route.status == TaskApprovalStatus.APPROVED and (
+                    route.execution_status in ("blocked_by_provider_limit", "recovery_required")
+                )
+                if not eligible:
+                    return None
 
         try:
             from gateway.task_persistence import resume_task as _durable_resume
@@ -672,11 +826,47 @@ class TaskApprovalRegistry:
         with self._lock:
             route = self._tasks.get(task_id)
             if route is None:
+                # Task was never in this process's memory (durable-only
+                # path): synthesize the in-memory entry from the row we
+                # just durably claimed, rather than dropping the claim.
+                pass
+            else:
+                route.status = TaskApprovalStatus.EXECUTING
+                route.execution_status = "executing"
+                route.execution_claim_token = token
+                snapshot = _copy(route)
+
+        if route is None:
+            try:
+                from gateway.task_persistence import get_task_row
+
+                row = get_task_row(task_id)
+            except Exception:
+                logger.error(
+                    "task_persistence: failed to re-read task %s after "
+                    "durable-only resume claim", task_id, exc_info=True,
+                )
                 return None
-            route.status = TaskApprovalStatus.EXECUTING
-            route.execution_status = "executing"
-            route.execution_claim_token = token
-            snapshot = _copy(route)
+            if row is None:
+                return None
+            hydrated = _route_from_row(row)
+            if hydrated is None:
+                return None
+            # _route_from_row derives .status from the durable
+            # approval_status column, which stays 'approved' even while
+            # execution_status progresses to 'executing' (see
+            # _approval_status_for_persistence) — override it explicitly so
+            # the hydrated in-memory copy matches the EXECUTING semantics
+            # the non-durable branch above sets directly.
+            hydrated.status = TaskApprovalStatus.EXECUTING
+            hydrated.execution_status = "executing"
+            hydrated.execution_claim_token = token
+            with self._lock:
+                self._tasks[hydrated.task_id] = hydrated
+                if hydrated.dedupe_key:
+                    self._dedupe[hydrated.dedupe_key] = hydrated.task_id
+                snapshot = _copy(hydrated)
+
         _audit("resumed", snapshot)
         _persist(snapshot)
         return snapshot
@@ -706,36 +896,101 @@ class TaskApprovalRegistry:
 
         routes: list[TaskRoute] = []
         for row in rows:
-            try:
-                routes.append(TaskRoute(
-                    task_id=row["task_id"],
-                    session_key=row["session_key"],
-                    chat_id=row["chat_id"],
-                    thread_id=row["message_thread_id"] or "",
-                    user_id=row.get("user_id") or "",
-                    request_text=row["request_text"],
-                    risk=RiskLevel(row["risk_level"]),
-                    agent=AgentSelection(
-                        provider=row["selected_provider"], model=row["selected_model"]
-                    ),
-                    status=TaskApprovalStatus(row["approval_status"]),
-                    created_at=row["created_at"],
-                    decided_at=row.get("approved_at") or row.get("rejected_at"),
-                    decided_by=row.get("decided_by"),
-                    executed_at=row.get("executed_at"),
-                    execution_status=row["execution_status"],
-                    prompt_sent=bool(row.get("prompt_sent")),
-                    dedupe_key=row.get("dedupe_key"),
-                    execution_claim_token=row.get("execution_claim_token"),
-                ))
-            except (ValueError, KeyError):
-                logger.error(
-                    "task_persistence: skipping malformed row for task %s "
-                    "while listing session %s",
-                    row.get("task_id", "?"), session_key, exc_info=True,
-                )
-                continue
+            route = _route_from_row(row)
+            if route is not None:
+                routes.append(route)
         return routes
+
+    def resolve_for_callback(self, task_id: str) -> Optional[TaskRoute]:
+        """Resolve a task for a Telegram callback (Approve/Reject/Revise/
+        Cancel/Retry), trying the in-memory registry first and falling back
+        to the durable V1.1 row if not found in memory.
+
+        This is READ-ONLY reconstruction — it does not insert the durably
+        loaded row back into ``self._tasks``, so it never silently changes
+        this process's hot-registry state as a side effect of a lookup. The
+        caller (adapter callback handler) uses the returned snapshot only to
+        run ownership/session validation and to decide which registry
+        method (``approve``/``reject``/``cancel``/``resume``) to call next;
+        those methods each independently re-verify eligibility against the
+        durable row via their own atomic CAS before mutating anything, so a
+        stale or reconstructed snapshot here can never itself cause an
+        unsafe transition — at worst a stale read makes the caller attempt
+        a transition that the CAS then correctly rejects.
+
+        Never auto-executes: this method performs no state transition and
+        no execution claim by itself.
+        """
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is not None:
+                return _copy(route)
+
+        try:
+            from gateway.task_persistence import get_task_row
+
+            row = get_task_row(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: durable get_task_row failed while "
+                "resolving callback for task %s", task_id, exc_info=True,
+            )
+            return None
+        if row is None:
+            return None
+        return _route_from_row(row)
+
+    @staticmethod
+    def validate_callback_identity(
+        route: "TaskRoute", *, platform: str, chat_id: str,
+        thread_id: Optional[str],
+    ) -> bool:
+        """Verify a callback's originating chat/topic matches the task's
+        persisted identity exactly. Read-only; performs no mutation.
+
+        Checks, in order:
+          - platform is telegram (this router only ever creates Telegram
+            tasks; a non-Telegram caller is trivially a mismatch)
+          - chat_id matches exactly (string comparison)
+          - thread_id matches exactly, EXCEPT that a private/general lane
+            is intentionally normalized: an absent/None caller thread_id
+            and a stored thread_id of "" both mean "no forum topic" (DM or
+            a non-forum group), so those two both compare equal rather than
+            None != "" failing a legitimate private-chat callback.
+          - session_key, independently re-derived from the caller's own
+            chat_id/thread_id via the same canonical builder used at task
+            creation (``gateway.session.build_telegram_topic_session_key``),
+            must match the task's stored ``session_key`` exactly. This is
+            defense-in-depth on top of the chat_id/thread_id checks above:
+            it catches any future divergence between how those two fields
+            are compared and how session_key is actually derived, rather
+            than trusting the field-by-field checks alone.
+
+        Returns False (fail closed) for any mismatch or malformed input —
+        callers must treat False as "deny, no state change, no info leak
+        beyond a generic message".
+        """
+        if platform != "telegram":
+            return False
+        if str(route.chat_id) != str(chat_id or ""):
+            return False
+        route_thread = str(route.thread_id or "")
+        caller_thread = str(thread_id) if thread_id not in (None, "") else ""
+        if route_thread != caller_thread:
+            return False
+
+        try:
+            from gateway.session import build_telegram_topic_session_key
+
+            expected_session_key = build_telegram_topic_session_key(chat_id, thread_id)
+        except Exception:
+            logger.error(
+                "task_router: failed to derive session_key for callback "
+                "identity validation (task %s) — failing closed",
+                route.task_id, exc_info=True,
+            )
+            return False
+        return route.session_key == expected_session_key
 
     def load_from_persistence(self) -> int:
         """Startup recovery: rebuild in-memory state from durable rows.
@@ -776,37 +1031,8 @@ class TaskApprovalRegistry:
         loaded = 0
         with self._lock:
             for row in rows:
-                try:
-                    risk = RiskLevel(row["risk_level"])
-                    status = TaskApprovalStatus(row["approval_status"])
-                    agent = AgentSelection(
-                        provider=row["selected_provider"], model=row["selected_model"]
-                    )
-                    route = TaskRoute(
-                        task_id=row["task_id"],
-                        session_key=row["session_key"],
-                        chat_id=row["chat_id"],
-                        thread_id=row["message_thread_id"] or "",
-                        user_id=row.get("user_id") or "",
-                        request_text=row["request_text"],
-                        risk=risk,
-                        agent=agent,
-                        status=status,
-                        created_at=row["created_at"],
-                        decided_at=row.get("approved_at") or row.get("rejected_at"),
-                        decided_by=row.get("decided_by"),
-                        executed_at=row.get("executed_at"),
-                        execution_status=row["execution_status"],
-                        prompt_sent=bool(row.get("prompt_sent")),
-                        dedupe_key=row.get("dedupe_key"),
-                        execution_claim_token=row.get("execution_claim_token"),
-                    )
-                except (ValueError, KeyError):
-                    logger.error(
-                        "task_persistence: skipping malformed row for task "
-                        "%s during startup recovery",
-                        row.get("task_id", "?"), exc_info=True,
-                    )
+                route = _route_from_row(row)
+                if route is None:
                     continue
                 self._tasks[route.task_id] = route
                 if route.dedupe_key:

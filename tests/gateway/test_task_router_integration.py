@@ -288,11 +288,12 @@ def _make_adapter(extra=None):
     return adapter
 
 
-def _make_query(data, *, chat_id=12345, user_id="12345", first_name="Owner"):
+def _make_query(data, *, chat_id=12345, user_id="12345", first_name="Owner", thread_id=None):
     query = AsyncMock()
     query.data = data
     query.message = MagicMock()
     query.message.chat_id = chat_id
+    query.message.message_thread_id = thread_id
     query.from_user = MagicMock()
     query.from_user.id = user_id
     query.from_user.first_name = first_name
@@ -311,7 +312,7 @@ class TestTelegramTaskApprovalCallback:
         adapter = _make_adapter()
         registry = get_task_registry()
         route = registry.create_or_get(
-            dedupe_key="cb-approve-1", session_key="agent:main:telegram:dm:12345:9",
+            dedupe_key="cb-approve-1", session_key="telegram:12345:9",
             chat_id="12345", thread_id="9", user_id="12345",
             request_text="please deploy this", risk=RiskLevel.HIGH,
             agent=select_agent_for_risk(RiskLevel.HIGH),
@@ -323,7 +324,7 @@ class TestTelegramTaskApprovalCallback:
         bound = SimpleNamespace(__self__=runner_stub)
         adapter._message_handler = bound
 
-        update, query = _make_query(f"tr:approve:{route.task_id}")
+        update, query = _make_query(f"tr:approve:{route.task_id}", thread_id="9")
         context = MagicMock()
 
         import os as _os
@@ -342,7 +343,7 @@ class TestTelegramTaskApprovalCallback:
         adapter = _make_adapter()
         registry = get_task_registry()
         route = registry.create_or_get(
-            dedupe_key="cb-reject-1", session_key="agent:main:telegram:dm:12345:9",
+            dedupe_key="cb-reject-1", session_key="telegram:12345:9",
             chat_id="12345", thread_id="9", user_id="12345",
             request_text="rm -rf /data", risk=RiskLevel.CRITICAL,
             agent=select_agent_for_risk(RiskLevel.CRITICAL),
@@ -353,7 +354,7 @@ class TestTelegramTaskApprovalCallback:
         runner_stub = SimpleNamespace(_resume_approved_telegram_task=resume_mock)
         adapter._message_handler = SimpleNamespace(__self__=runner_stub)
 
-        update, query = _make_query(f"tr:reject:{route.task_id}")
+        update, query = _make_query(f"tr:reject:{route.task_id}", thread_id="9")
         context = MagicMock()
 
         monkeypatch.setattr(_os, "environ", {**_os.environ, "TELEGRAM_ALLOWED_USERS": "*"})
@@ -369,7 +370,7 @@ class TestTelegramTaskApprovalCallback:
         adapter = _make_adapter()
         registry = get_task_registry()
         route = registry.create_or_get(
-            dedupe_key="cb-double-1", session_key="agent:main:telegram:dm:12345:9",
+            dedupe_key="cb-double-1", session_key="telegram:12345:9",
             chat_id="12345", thread_id="9", user_id="12345",
             request_text="please deploy this", risk=RiskLevel.HIGH,
             agent=select_agent_for_risk(RiskLevel.HIGH),
@@ -381,9 +382,9 @@ class TestTelegramTaskApprovalCallback:
         )
         monkeypatch.setattr(_os, "environ", {**_os.environ, "TELEGRAM_ALLOWED_USERS": "*"})
 
-        update1, query1 = _make_query(f"tr:approve:{route.task_id}")
+        update1, query1 = _make_query(f"tr:approve:{route.task_id}", thread_id="9")
         await adapter._handle_callback_query(update1, MagicMock())
-        update2, query2 = _make_query(f"tr:approve:{route.task_id}")
+        update2, query2 = _make_query(f"tr:approve:{route.task_id}", thread_id="9")
         await adapter._handle_callback_query(update2, MagicMock())
 
         resume_mock.assert_awaited_once_with(route.task_id)
