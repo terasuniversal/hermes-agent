@@ -1,0 +1,381 @@
+"""Durable persistence for the Telegram task risk router (gateway/task_router.py).
+
+Backs :class:`gateway.task_router.TaskApprovalRegistry` with a row per task
+in the shared ``state.db`` (same file, WAL/DELETE fallback, and connection
+lifecycle conventions as ``gateway.delivery_ledger`` and
+``tools.async_delegation``). The registry keeps its existing in-memory dict
+as a hot cache; every state transition additionally durably persists here
+so a gateway restart never silently loses:
+
+  - a PENDING approval (still PENDING after restart — approver must act
+    again through the same task_id; the Telegram approval card is not
+    re-sent automatically, matching the "no auto-execute" requirement)
+  - a terminal REJECTED / EXECUTED decision (both remain terminal forever)
+  - an in-flight EXECUTING task interrupted by the crash/restart — this is
+    the one case that must NEVER be silently resumed as if nothing
+    happened. On restart, any row still in EXECUTING with no matching live
+    owner is flagged ``execution_status='recovery_required'`` and the
+    approval_status is left untouched (APPROVED) so a human can inspect and
+    manually re-approve/re-run it. It is never auto-re-executed.
+
+Design notes:
+
+  - One row per task_id, upserted on every registry transition
+    (created/prompt_claimed/approved/rejected/executing/executed). This
+    mirrors the existing ``task_audit`` log line-per-event contract but
+    keeps only current state (not history) so restart recovery is a single
+    indexed lookup, not a log replay.
+  - ``execution_claim_token`` implements the atomic single-execution gate
+    durably: ``consume_for_execution`` only succeeds when it can
+    UPDATE...WHERE approval_status='approved' AND execution_claim_token IS
+    NULL in one statement, exactly mirroring the in-memory registry's
+    ``status != APPROVED -> None`` compare-and-set. A second concurrent
+    caller (duplicate Approve callback, or a race between two gateway
+    processes during a rolling restart) sees zero rows affected and gets
+    ``None``, never a second claim.
+  - BLOCKED_BY_PROVIDER_LIMIT is a first-class ``execution_status`` value.
+    It is scoped to exactly one task_id/session_key: HIGH/CRITICAL tasks in
+    other Telegram topics, and LOW/MEDIUM tasks (routed to a different
+    provider entirely), are never gated by another task's persisted row —
+    there is no global lock, only a per-task_id row.
+  - No new external service: SQLite only, same file as the rest of the
+    gateway's durable-but-lightweight state (delivery ledger, cron ledger,
+    async delegation). Redis/Postgres are not required at this scale (one
+    row per Telegram task; the whole registry is single-digit-KB even at
+    thousands of rows) and would add an operational dependency for no
+    correctness gain in a single-process gateway.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
+
+from hermes_constants import get_hermes_home
+
+logger = logging.getLogger("gateway.task_persistence")
+
+_DB_LOCK = threading.Lock()
+
+# Terminal execution_status values a restarted process must never touch again.
+TERMINAL_EXECUTION_STATUSES = frozenset({"executed", "failed", "rejected"})
+
+# execution_status a stale EXECUTING row is rewritten to on startup recovery.
+# Deliberately distinct from every value the live registry ever sets itself,
+# so a human/ops query can find "restart interrupted this" unambiguously.
+RECOVERY_REQUIRED = "recovery_required"
+
+
+def _db_path():
+    return get_hermes_home() / "state.db"
+
+
+def _connect() -> sqlite3.Connection:
+    path = _db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    try:
+        _initialize_schema(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _initialize_schema(conn: sqlite3.Connection) -> None:
+    from hermes_state import apply_wal_with_fallback
+
+    apply_wal_with_fallback(conn, db_label="state.db (task_persistence)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS telegram_task_routes (
+            task_id TEXT PRIMARY KEY,
+            platform TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            message_thread_id TEXT,
+            session_key TEXT NOT NULL,
+            user_id TEXT,
+            dedupe_key TEXT,
+            request_text TEXT NOT NULL,
+            risk_level TEXT NOT NULL,
+            selected_provider TEXT NOT NULL,
+            selected_model TEXT NOT NULL,
+            approval_status TEXT NOT NULL,
+            execution_status TEXT NOT NULL,
+            prompt_sent INTEGER NOT NULL DEFAULT 0,
+            execution_claim_token TEXT,
+            decided_by TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            approved_at REAL,
+            rejected_at REAL,
+            executed_at REAL,
+            owner_pid INTEGER,
+            owner_started_at INTEGER
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ttr_dedupe ON telegram_task_routes(dedupe_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ttr_session ON telegram_task_routes(session_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ttr_status ON telegram_task_routes(approval_status, execution_status)"
+    )
+
+
+@contextmanager
+def _transaction() -> Iterator[sqlite3.Connection]:
+    conn = _connect()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def _owner_stamp() -> tuple[int, Optional[int]]:
+    pid = os.getpid()
+    try:
+        from gateway.status import get_process_start_time
+
+        return pid, get_process_start_time(pid)
+    except Exception:
+        return pid, None
+
+
+def _owner_alive(pid: Any, started_at: Any) -> bool:
+    if not pid:
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    try:
+        from gateway.status import get_process_start_time
+
+        current = get_process_start_time(pid)
+    except Exception:
+        return False
+    if current is None or started_at is None:
+        return False
+    try:
+        return int(current) == int(started_at)
+    except (TypeError, ValueError):
+        return False
+
+
+def upsert_task_row(
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    message_thread_id: str,
+    session_key: str,
+    user_id: str,
+    dedupe_key: Optional[str],
+    request_text: str,
+    risk_level: str,
+    selected_provider: str,
+    selected_model: str,
+    approval_status: str,
+    execution_status: str,
+    prompt_sent: bool = False,
+    decided_by: Optional[str] = None,
+    created_at: Optional[float] = None,
+    approved_at: Optional[float] = None,
+    rejected_at: Optional[float] = None,
+    executed_at: Optional[float] = None,
+) -> None:
+    """Best-effort durable upsert of a task's current state.
+
+    Never raises to the caller — persistence failures must not block the
+    in-memory registry (same contract as ``delivery_ledger``): callers wrap
+    registry transitions with this and swallow exceptions via ``try/except``
+    at the call site in ``task_router.py``.
+    """
+    now = time.time()
+    created_at = created_at if created_at is not None else now
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """INSERT INTO telegram_task_routes (
+                task_id, platform, chat_id, message_thread_id, session_key,
+                user_id, dedupe_key, request_text, risk_level,
+                selected_provider, selected_model, approval_status,
+                execution_status, prompt_sent, decided_by, created_at,
+                updated_at, approved_at, rejected_at, executed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                approval_status=excluded.approval_status,
+                execution_status=excluded.execution_status,
+                prompt_sent=excluded.prompt_sent,
+                decided_by=COALESCE(excluded.decided_by, telegram_task_routes.decided_by),
+                updated_at=excluded.updated_at,
+                approved_at=COALESCE(excluded.approved_at, telegram_task_routes.approved_at),
+                rejected_at=COALESCE(excluded.rejected_at, telegram_task_routes.rejected_at),
+                executed_at=COALESCE(excluded.executed_at, telegram_task_routes.executed_at)
+            """,
+            (
+                task_id, platform, chat_id, message_thread_id, session_key,
+                user_id, dedupe_key, request_text, risk_level,
+                selected_provider, selected_model, approval_status,
+                execution_status, int(prompt_sent), decided_by, created_at,
+                now, approved_at, rejected_at, executed_at,
+            ),
+        )
+
+
+def claim_execution(task_id: str) -> Optional[str]:
+    """Durable atomic single-execution claim.
+
+    Succeeds (returns a fresh claim token) only when the row is currently
+    ``approval_status='approved'`` AND has no existing claim token — the
+    exact durable mirror of the in-memory registry's APPROVED-only
+    ``consume_for_execution`` gate. A duplicate Approve callback, or two
+    gateway processes racing the same task after a restart, both attempt
+    this UPDATE; only one affects a row, so only one ever receives a token.
+    """
+    token = uuid.uuid4().hex
+    pid, started = _owner_stamp()
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE telegram_task_routes
+               SET execution_status='executing', execution_claim_token=?,
+                   owner_pid=?, owner_started_at=?, updated_at=?
+               WHERE task_id=? AND approval_status='approved'
+                 AND execution_claim_token IS NULL""",
+            (token, pid, started, now, task_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+    return token
+
+
+def mark_executed(task_id: str, *, success: bool) -> None:
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE telegram_task_routes
+               SET execution_status=?, executed_at=?, updated_at=?
+               WHERE task_id=?""",
+            ("executed" if success else "failed", now, now, task_id),
+        )
+
+
+def mark_blocked_by_provider_limit(task_id: str) -> None:
+    """Persist a provider/session-quota block for exactly this task.
+
+    Scoped to one row: it never touches other tasks, other sessions, or
+    other topics, so a Claude quota block on one HIGH/CRITICAL task cannot
+    stall Codex LOW/MEDIUM routing or any other Telegram topic. The
+    execution claim token is cleared so the task is durably resumable —
+    a later manual retry can re-claim it via ``claim_execution`` once the
+    provider quota clears, without any fallback model being substituted.
+    """
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """UPDATE telegram_task_routes
+               SET execution_status='blocked_by_provider_limit',
+                   execution_claim_token=NULL, updated_at=?
+               WHERE task_id=?""",
+            (now, task_id),
+        )
+
+
+def get_task_row(task_id: str) -> Optional[Dict[str, Any]]:
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM telegram_task_routes WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        columns = [d[0] for d in conn.execute(
+            "SELECT * FROM telegram_task_routes WHERE task_id=?", (task_id,)
+        ).description]
+        return dict(zip(columns, row))
+
+
+def get_task_row_by_dedupe(dedupe_key: str) -> Optional[Dict[str, Any]]:
+    if not dedupe_key:
+        return None
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT * FROM telegram_task_routes WHERE dedupe_key=? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (dedupe_key,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        columns = [d[0] for d in cur.description]
+        return dict(zip(columns, row))
+
+
+def load_incomplete_tasks() -> List[Dict[str, Any]]:
+    """Return every task row not in a terminal ``approval_status``.
+
+    Used by gateway startup recovery: PENDING rows stay PENDING (never
+    auto-approved/auto-sent again), REJECTED/EXECUTED rows are excluded
+    here because they are already terminal and need no recovery action.
+    """
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT * FROM telegram_task_routes "
+            "WHERE approval_status IN ('pending', 'approved')"
+        )
+        columns = [d[0] for d in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
+def recover_stale_executing_tasks() -> List[Dict[str, Any]]:
+    """Startup recovery pass: flag EXECUTING rows with no live owner.
+
+    A row left in ``execution_status='executing'`` whose ``owner_pid`` /
+    ``owner_started_at`` no longer identifies a live process means the
+    previous gateway process died mid-execution. Per the no-blind-rerun
+    requirement, such a row is NEVER re-claimed or re-executed
+    automatically here — it is only relabeled ``recovery_required`` so a
+    human/ops path can decide what to do. ``approval_status`` (APPROVED) is
+    left untouched: the task is not un-approved, it simply cannot resume by
+    itself.
+
+    Returns the list of rows that were flagged, for startup logging.
+    """
+    now = time.time()
+    flagged: List[Dict[str, Any]] = []
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT task_id, owner_pid, owner_started_at FROM telegram_task_routes "
+            "WHERE execution_status='executing'"
+        )
+        rows = cur.fetchall()
+        for task_id, owner_pid, owner_started_at in rows:
+            if _owner_alive(owner_pid, owner_started_at):
+                continue  # a live process (rare: fast in-process restart) still owns it
+            conn.execute(
+                """UPDATE telegram_task_routes
+                   SET execution_status=?, updated_at=?
+                   WHERE task_id=?""",
+                (RECOVERY_REQUIRED, now, task_id),
+            )
+            flagged.append({
+                "task_id": task_id,
+                "owner_pid": owner_pid,
+                "owner_started_at": owner_started_at,
+            })
+    if flagged:
+        logger.warning(
+            "task_persistence: %d task(s) were EXECUTING when the previous "
+            "gateway process stopped; flagged %s (not auto-resumed): %s",
+            len(flagged), RECOVERY_REQUIRED,
+            [f["task_id"] for f in flagged],
+        )
+    return flagged

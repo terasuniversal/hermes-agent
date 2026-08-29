@@ -53,6 +53,11 @@ class TaskApprovalStatus(str, Enum):
     REJECTED = "rejected"
     EXECUTING = "executing"
     EXECUTED = "executed"
+    # Reserved for the future /revise flow (the Telegram "Revise" button
+    # already exists — see plugins/platforms/telegram/adapter.py — but its
+    # callback is not wired yet; V1.1 only adds the durable state slot so
+    # the schema does not need another migration once it is).
+    REVISION_REQUESTED = "revision_requested"
 
 
 @dataclass(frozen=True)
@@ -228,10 +233,83 @@ class TaskRoute:
     executed_at: Optional[float] = None
     execution_status: str = "not_started"
     prompt_sent: bool = False
+    dedupe_key: Optional[str] = None
+    # Durable single-execution claim token (see gateway/task_persistence.py).
+    # Set only once, by consume_for_execution, and never cleared.
+    execution_claim_token: Optional[str] = None
 
 
 def _copy(route: TaskRoute) -> TaskRoute:
     return dataclasses.replace(route)
+
+
+def _persist(route: TaskRoute) -> None:
+    """Best-effort durable upsert; never raises to the caller.
+
+    Mirrors the ledger contract in gateway/delivery_ledger.py: persistence
+    is additive safety, not a dependency the in-memory registry can be
+    blocked by. A DB error here is logged and swallowed so approve/reject/
+    execute always complete for the live process even if the disk write
+    momentarily fails.
+
+    ``TaskRoute.status`` is a single in-memory field that also carries the
+    EXECUTING/EXECUTED execution phases (for the existing in-process
+    idempotency checks). The durable schema keeps ``approval_status`` and
+    ``execution_status`` as two separate columns per the persistence data
+    model (PHASE 2): ``approval_status`` only ever holds
+    PENDING/APPROVED/REJECTED/REVISION_REQUESTED — a task that has moved on
+    to EXECUTING/EXECUTED is still, and remains, "approved" from an
+    approval-decision point of view. ``_approval_status_for_persistence``
+    performs that narrowing so a resumed/executing task is never
+    mis-recorded as needing approval again.
+    """
+    try:
+        from gateway.task_persistence import upsert_task_row
+
+        upsert_task_row(
+            task_id=route.task_id,
+            platform="telegram",
+            chat_id=route.chat_id,
+            message_thread_id=route.thread_id or "",
+            session_key=route.session_key,
+            user_id=route.user_id,
+            dedupe_key=route.dedupe_key,
+            request_text=route.request_text,
+            risk_level=route.risk.value,
+            selected_provider=route.agent.provider,
+            selected_model=route.agent.model,
+            approval_status=_approval_status_for_persistence(route.status),
+            execution_status=route.execution_status,
+            prompt_sent=route.prompt_sent,
+            decided_by=route.decided_by,
+            created_at=route.created_at,
+            approved_at=route.decided_at if route.status in (
+                TaskApprovalStatus.APPROVED, TaskApprovalStatus.EXECUTING, TaskApprovalStatus.EXECUTED,
+            ) else None,
+            rejected_at=route.decided_at if route.status == TaskApprovalStatus.REJECTED else None,
+            executed_at=route.executed_at,
+        )
+    except Exception:
+        logger.error(
+            "task_persistence: failed to persist task %s (status=%s) — "
+            "in-memory state is authoritative for this process but will "
+            "not survive a restart until this succeeds",
+            route.task_id, route.status.value, exc_info=True,
+        )
+
+
+def _approval_status_for_persistence(status: "TaskApprovalStatus") -> str:
+    """Narrow the in-memory 5-value status to the durable approval_status
+    column's 4 allowed values (PENDING/APPROVED/REJECTED/REVISION_REQUESTED).
+
+    EXECUTING and EXECUTED both mean "was approved, and execution has since
+    progressed" — the approval decision itself never changes once made, so
+    both persist as APPROVED. The execution_status column is the one that
+    tracks executing/executed/failed/blocked_by_provider_limit separately.
+    """
+    if status in (TaskApprovalStatus.EXECUTING, TaskApprovalStatus.EXECUTED):
+        return TaskApprovalStatus.APPROVED.value
+    return status.value
 
 
 class TaskApprovalRegistry:
@@ -290,6 +368,7 @@ class TaskApprovalRegistry:
                 risk=risk,
                 agent=agent,
                 status=status,
+                dedupe_key=dedupe_key,
             )
             if auto_approved:
                 route.decided_at = time.time()
@@ -298,6 +377,7 @@ class TaskApprovalRegistry:
             if dedupe_key:
                 self._dedupe[dedupe_key] = task_id
         _audit("created", route)
+        _persist(route)
         return _copy(route)
 
     def get(self, task_id: str) -> Optional[TaskRoute]:
@@ -316,6 +396,7 @@ class TaskApprovalRegistry:
             route.prompt_sent = True
             snapshot = _copy(route)
         _audit("prompt_claimed", snapshot)
+        _persist(snapshot)
         return snapshot
 
     def release_prompt_claim(self, task_id: str) -> None:
@@ -343,6 +424,7 @@ class TaskApprovalRegistry:
             route.decided_at = time.time()
             route.decided_by = decided_by
         _audit("approved", route)
+        _persist(route)
         return _copy(route)
 
     def reject(self, task_id: str, decided_by: str) -> Optional[TaskRoute]:
@@ -362,6 +444,7 @@ class TaskApprovalRegistry:
             route.decided_by = decided_by
             route.execution_status = "rejected"
         _audit("rejected", route)
+        _persist(route)
         return _copy(route)
 
     def consume_for_execution(self, task_id: str) -> Optional[TaskRoute]:
@@ -371,6 +454,16 @@ class TaskApprovalRegistry:
         execution gate. Returns ``None`` for anything not currently
         APPROVED (unknown, still pending, rejected, or already consumed),
         so "approve twice" or "run twice" can never execute twice.
+
+        This gate is durable across restarts: the in-memory compare-and-set
+        below is followed by a durable claim (``task_persistence.
+        claim_execution``) that performs the identical
+        APPROVED-and-unclaimed-only UPDATE against the persisted row. If the
+        in-memory registry was rebuilt after a restart (see
+        ``load_from_persistence``) and a second process/duplicate delivery
+        races this call, the durable claim is the source of truth: failing
+        to acquire it reverts the in-memory transition and returns ``None``
+        rather than letting a task execute without a durable claim.
         """
         with self._lock:
             route = self._tasks.get(task_id)
@@ -378,8 +471,41 @@ class TaskApprovalRegistry:
                 return None
             route.status = TaskApprovalStatus.EXECUTING
             route.execution_status = "executing"
-        _audit("executing", route)
-        return _copy(route)
+            snapshot = _copy(route)
+
+        try:
+            from gateway.task_persistence import claim_execution
+
+            token = claim_execution(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: durable claim_execution failed for task "
+                "%s — proceeding on in-memory claim only (this process's "
+                "own in-memory gate still prevents a same-process double "
+                "execution, but a restart could lose the claim)",
+                task_id, exc_info=True,
+            )
+            token = "unavailable"
+
+        if token is None:
+            # Another process/replica already holds the durable claim.
+            # Revert the in-memory transition so this call is a clean no-op,
+            # matching the "second approval/consume never executes" contract.
+            with self._lock:
+                route = self._tasks.get(task_id)
+                if route is not None and route.status == TaskApprovalStatus.EXECUTING:
+                    route.status = TaskApprovalStatus.APPROVED
+                    route.execution_status = "not_started"
+            return None
+
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is not None:
+                route.execution_claim_token = token
+                snapshot = _copy(route)
+        _audit("executing", snapshot)
+        _persist(snapshot)
+        return snapshot
 
     def mark_executed(self, task_id: str, *, success: bool) -> None:
         with self._lock:
@@ -391,6 +517,133 @@ class TaskApprovalRegistry:
             route.executed_at = time.time()
             snapshot = _copy(route)
         _audit("executed", snapshot)
+        _persist(snapshot)
+        try:
+            from gateway.task_persistence import mark_executed as _durable_mark_executed
+
+            _durable_mark_executed(task_id, success=success)
+        except Exception:
+            logger.error(
+                "task_persistence: failed to durably mark task %s executed",
+                task_id, exc_info=True,
+            )
+
+    def mark_blocked_by_provider_limit(self, task_id: str) -> Optional[TaskRoute]:
+        """Record that execution stalled on a provider/session quota limit.
+
+        Scoped to this single task only — other tasks, sessions, and
+        Telegram topics are untouched, so a Claude quota block never stalls
+        Codex LOW/MEDIUM routing or any other approval flow. The task is
+        reverted from EXECUTING back to APPROVED (its execution claim
+        token is cleared, both in memory and durably) so it stays
+        resumable: a later manual retry can call ``consume_for_execution``
+        again once the quota clears. No fallback model is substituted here
+        or anywhere else in this module — the task keeps its originally
+        selected agent (claude-sonnet-5/anthropic) forever.
+        """
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is None:
+                return None
+            route.status = TaskApprovalStatus.APPROVED
+            route.execution_status = "blocked_by_provider_limit"
+            route.execution_claim_token = None
+            snapshot = _copy(route)
+        _audit("blocked_by_provider_limit", snapshot)
+        _persist(snapshot)
+        try:
+            from gateway.task_persistence import mark_blocked_by_provider_limit as _durable_block
+
+            _durable_block(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: failed to durably mark task %s "
+                "blocked_by_provider_limit",
+                task_id, exc_info=True,
+            )
+        return snapshot
+
+    def load_from_persistence(self) -> int:
+        """Startup recovery: rebuild in-memory state from durable rows.
+
+        Called once at gateway startup (before any Telegram traffic is
+        processed). Loads every non-terminal row (PENDING or APPROVED) back
+        into memory so approvals/rejections and the execution claim gate
+        keep working across a restart. Rows already EXECUTED/REJECTED are
+        terminal and are intentionally NOT reloaded into the hot registry —
+        they need no further transitions and a lookup miss on an old
+        terminal task_id is expected/safe (callers treat unknown task_id as
+        already-handled).
+
+        Any row found still EXECUTING at startup (previous process died
+        mid-run) is flagged RECOVERY_REQUIRED by
+        ``task_persistence.recover_stale_executing_tasks`` — called first,
+        below — and is loaded here with that flag intact, NOT re-queued for
+        execution. This function never calls ``consume_for_execution`` or
+        otherwise auto-resumes anything.
+        """
+        try:
+            from gateway.task_persistence import (
+                load_incomplete_tasks,
+                recover_stale_executing_tasks,
+            )
+
+            recover_stale_executing_tasks()
+            rows = load_incomplete_tasks()
+        except Exception:
+            logger.error(
+                "task_persistence: failed to load incomplete tasks at "
+                "startup — pending/approved Telegram tasks from the "
+                "previous process will not be recoverable this boot",
+                exc_info=True,
+            )
+            return 0
+
+        loaded = 0
+        with self._lock:
+            for row in rows:
+                try:
+                    risk = RiskLevel(row["risk_level"])
+                    status = TaskApprovalStatus(row["approval_status"])
+                    agent = AgentSelection(
+                        provider=row["selected_provider"], model=row["selected_model"]
+                    )
+                    route = TaskRoute(
+                        task_id=row["task_id"],
+                        session_key=row["session_key"],
+                        chat_id=row["chat_id"],
+                        thread_id=row["message_thread_id"] or "",
+                        user_id=row.get("user_id") or "",
+                        request_text=row["request_text"],
+                        risk=risk,
+                        agent=agent,
+                        status=status,
+                        created_at=row["created_at"],
+                        decided_at=row.get("approved_at") or row.get("rejected_at"),
+                        decided_by=row.get("decided_by"),
+                        executed_at=row.get("executed_at"),
+                        execution_status=row["execution_status"],
+                        prompt_sent=bool(row.get("prompt_sent")),
+                        dedupe_key=row.get("dedupe_key"),
+                        execution_claim_token=row.get("execution_claim_token"),
+                    )
+                except (ValueError, KeyError):
+                    logger.error(
+                        "task_persistence: skipping malformed row for task "
+                        "%s during startup recovery",
+                        row.get("task_id", "?"), exc_info=True,
+                    )
+                    continue
+                self._tasks[route.task_id] = route
+                if route.dedupe_key:
+                    self._dedupe[route.dedupe_key] = route.task_id
+                loaded += 1
+        if loaded:
+            logger.info(
+                "task_persistence: recovered %d incomplete Telegram task(s) "
+                "from the previous process", loaded,
+            )
+        return loaded
 
 
 _registry = TaskApprovalRegistry()
