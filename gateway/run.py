@@ -12218,6 +12218,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         the ledger, and the background task later redelivered them too
         (duplicate delivery + re-paid turn).
         """
+        # Telegram task-router recovery: pure DB work, same class of
+        # pre-gate-release step as the delivery-ledger claim just below —
+        # rebuilds pending/approved task state and flags any task left
+        # EXECUTING by a crashed previous process as recovery_required
+        # (never auto-resumed). Best-effort: a failure here must not block
+        # startup or the ledger claim that follows.
+        try:
+            from gateway.task_router import get_task_registry
+
+            await asyncio.to_thread(get_task_registry().load_from_persistence)
+        except Exception:
+            logger.error(
+                "task_router: startup recovery of persisted Telegram tasks "
+                "failed; continuing startup without it",
+                exc_info=True,
+            )
+
         claimed = await self._claim_pending_obligations()
 
         async def _boot_sends() -> None:
@@ -17180,6 +17197,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "approve": self._handle_approve_command,
                 "deny": self._handle_deny_command,
                 "pause": self._handle_pause_command,
+                "task": self._handle_task_status_command,
                 "agents": self._handle_agents_command,
                 "background": self._handle_background_command,
                 "kanban": self._handle_kanban_command,
@@ -17237,6 +17255,58 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return (
             f"⏸️ Paused{suffix}. New cron/kanban/gateway work is on hold; "
             "in-flight work finishes normally. Use `/pause off` to resume."
+        )
+
+    async def _handle_task_status_command(self, event: MessageEvent):
+        """`/task <task_id>` — read-only status for a risk-routed task.
+
+        Looks up the durable row first (survives restart) and falls back to
+        the in-memory registry so a task created earlier in this same
+        process but not yet persisted (persistence write races/failures are
+        best-effort, see gateway/task_persistence.py) is still visible.
+        Read-only: never mutates approval/execution state.
+        """
+        task_id = (event.get_command_args() or "").strip().split()[0] if (event.get_command_args() or "").strip() else ""
+        if not task_id:
+            return "Usage: `/task <task_id>`"
+
+        row = None
+        try:
+            from gateway.task_persistence import get_task_row
+
+            row = await asyncio.to_thread(get_task_row, task_id)
+        except Exception:
+            logger.debug("task_persistence: get_task_row failed for %s", task_id, exc_info=True)
+
+        if row is not None:
+            created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row.get("created_at") or 0))
+            updated = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row.get("updated_at") or 0))
+            topic = row.get("message_thread_id") or "general"
+            return (
+                f"*Task:* `{task_id}`\n"
+                f"*Risk:* {row.get('risk_level', '?').upper()}\n"
+                f"*Provider/model:* {row.get('selected_provider')} / {row.get('selected_model')}\n"
+                f"*Approval state:* {row.get('approval_status')}\n"
+                f"*Execution state:* {row.get('execution_status')}\n"
+                f"*Chat/topic:* `{row.get('chat_id')}` / `{topic}`\n"
+                f"*Created:* {created}\n"
+                f"*Updated:* {updated}"
+            )
+
+        from gateway.task_router import get_task_registry
+
+        route = get_task_registry().get(task_id)
+        if route is None:
+            return f"No task found with id `{task_id}`."
+        created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(route.created_at))
+        return (
+            f"*Task:* `{task_id}` (in-memory only — not yet persisted)\n"
+            f"*Risk:* {route.risk.value.upper()}\n"
+            f"*Provider/model:* {route.agent.provider} / {route.agent.model}\n"
+            f"*Approval state:* {route.status.value}\n"
+            f"*Execution state:* {route.execution_status}\n"
+            f"*Chat/topic:* `{route.chat_id}` / `{route.thread_id or 'general'}`\n"
+            f"*Created:* {created}"
         )
 
     async def _busy_start_command(self, event: MessageEvent, quick_key: str, source):
@@ -18299,6 +18369,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "pause":
             return await self._handle_pause_command(event)
+
+        if canonical == "task":
+            return await self._handle_task_status_command(event)
 
         if canonical == "new":
             if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
@@ -19898,9 +19971,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         try:
             from gateway.task_router import get_task_registry
             success = bool(agent_result.get("success")) if isinstance(agent_result, dict) else True
+            if not success and self._is_provider_limit_task_result(agent_result):
+                # A provider/session quota block is not a normal execution
+                # failure: it must remain resumable and must not be recorded
+                # as a terminal 'executed'/'failed' outcome, and it must
+                # never trigger a fallback model for this or any other task.
+                get_task_registry().mark_blocked_by_provider_limit(task_id)
+                return
             get_task_registry().mark_executed(task_id, success=success)
         except Exception:
             logger.debug("task_router: failed to mark task %s executed", task_id, exc_info=True)
+
+    @staticmethod
+    def _is_provider_limit_task_result(agent_result) -> bool:
+        """Best-effort detection of a provider/session quota failure.
+
+        Deliberately conservative (string-matches the recorded error only)
+        so an ordinary tool/runtime failure is never mis-recorded as a
+        resumable quota block. Used only to choose which durable status a
+        failed HIGH/CRITICAL task's execution gets — it never changes which
+        model/provider is selected (no fallback is ever substituted here).
+        """
+        if not isinstance(agent_result, dict):
+            return False
+        error_text = str(agent_result.get("error") or "").lower()
+        if not error_text:
+            return False
+        return any(
+            marker in error_text
+            for marker in ("429", "rate limit", "session limit", "quota")
+        )
 
     async def _resume_approved_telegram_task(self, task_id: str) -> None:
         """Re-dispatch a HIGH/CRITICAL task after it clears Telegram approval.
