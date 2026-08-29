@@ -50,9 +50,10 @@ class _AuthRunner:
 
 def _make_route(registry, *, risk=RiskLevel.HIGH, chat_id="12345", thread_id="",
                  request_text="please deploy to production"):
+    from gateway.session import build_telegram_topic_session_key
+
     agent = select_agent_for_risk(risk)
-    session_key = f"agent:main:telegram:group:{chat_id}:{thread_id}" if thread_id \
-        else f"agent:main:telegram:dm:{chat_id}"
+    session_key = build_telegram_topic_session_key(chat_id, thread_id or None)
     return registry.create_or_get(
         dedupe_key=None,
         session_key=session_key,

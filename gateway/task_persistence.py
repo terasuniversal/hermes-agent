@@ -231,6 +231,49 @@ def upsert_task_row(
         )
 
 
+def approve_task(task_id: str, *, decided_by: str) -> bool:
+    """Durable atomic PENDING -> APPROVED compare-and-set.
+
+    Succeeds (returns True) only when the row is currently
+    ``approval_status='pending'`` — the exact durable mirror of the
+    in-memory registry's PENDING-only ``approve`` gate. Used by the durable
+    callback-resolution fallback (V1.2.1) so Approve keeps working when a
+    task was never loaded into this process's in-memory registry (e.g.
+    created just before a restart), without weakening the single-decision
+    guarantee: a second Approve, or an Approve after Reject/Cancel, matches
+    zero rows and returns False.
+    """
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE telegram_task_routes
+               SET approval_status='approved', decided_by=?,
+                   approved_at=?, updated_at=?
+               WHERE task_id=? AND approval_status='pending'""",
+            (decided_by, now, now, task_id),
+        )
+        return cursor.rowcount > 0
+
+
+def reject_task(task_id: str, *, decided_by: str) -> bool:
+    """Durable atomic PENDING -> REJECTED compare-and-set.
+
+    Mirrors ``approve_task`` exactly but for the Reject/Revise path — only
+    a currently-PENDING row can be rejected; a second Reject, or a Reject
+    after Approve/Cancel, matches zero rows and returns False.
+    """
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE telegram_task_routes
+               SET approval_status='rejected', execution_status='rejected',
+                   decided_by=?, rejected_at=?, updated_at=?
+               WHERE task_id=? AND approval_status='pending'""",
+            (decided_by, now, now, task_id),
+        )
+        return cursor.rowcount > 0
+
+
 def claim_execution(task_id: str) -> Optional[str]:
     """Durable atomic single-execution claim.
 

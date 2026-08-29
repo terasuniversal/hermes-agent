@@ -6442,31 +6442,44 @@ class TelegramAdapter(BasePlatformAdapter):
 
     async def _handle_task_control_callback(
         self, query, choice: str, task_id: str, *, query_chat_id,
+        query_thread_id=None,
     ) -> None:
         """Handle `tr:cancel:<task_id>` / `tr:retry:<task_id>` button taps.
 
-        Ownership/scope check: the task's recorded chat_id (from the
-        registry/durable row) must match the chat this callback arrived on
-        — a button rendered in one chat can never cancel/retry a task that
-        belongs to a different chat, even if a task_id were guessed or
-        replayed cross-chat. Duplicate-callback protection is the same
-        atomic-CAS pattern as approve/reject: ``registry.cancel``/
-        ``registry.resume`` only succeed once; a second tap (or a race
-        between Cancel and Retry) resolves to a clean no-op for the loser.
+        Resolution is durable: ``registry.resolve_for_callback`` tries the
+        in-memory registry first, then falls back to the persisted V1.1 row
+        if this process never loaded the task (e.g. a task created just
+        before a restart, or recovered from a crash) — so Cancel/Retry keep
+        working across a restart, not just Approve/Reject.
+
+        Ownership/scope check: ``registry.validate_callback_identity``
+        verifies platform + chat_id + message_thread_id + session_key all
+        match the task's persisted identity exactly (independently
+        re-derived, not just compared field-by-field) before anything else
+        runs. A callback from a different chat, a different forum topic, or
+        a forged/foreign task_id fails closed here with a generic message —
+        no task state mutation, no execution, no internal ID disclosure
+        beyond the task_id the caller already had. Duplicate-callback
+        protection is the same atomic-CAS pattern as approve/reject:
+        ``registry.cancel``/``registry.resume`` only succeed once; a second
+        tap (or a race between Cancel and Retry) resolves to a clean no-op
+        for the loser.
         """
         from gateway.task_router import get_task_registry
 
         registry = get_task_registry()
-        route = registry.get(task_id)
+        route = registry.resolve_for_callback(task_id)
         if route is None:
             await query.answer(text="Task not found.")
             return
 
-        if query_chat_id is not None and str(route.chat_id) != str(query_chat_id):
-            # Never let a callback from a different chat mutate this task —
-            # scope/ownership check, independent of the authorization gate
-            # already applied by the caller.
-            await query.answer(text="This task does not belong to this chat.")
+        if not registry.validate_callback_identity(
+            route, platform="telegram", chat_id=query_chat_id,
+            thread_id=query_thread_id,
+        ):
+            # Fail closed: never reveal which part of the identity check
+            # failed, and never mutate state for a mismatched callback.
+            await query.answer(text="This action is not valid in this chat/topic.")
             return
 
         user_display = getattr(query.from_user, "first_name", "User")
@@ -7623,22 +7636,51 @@ class TelegramAdapter(BasePlatformAdapter):
                 if choice in ("cancel", "retry"):
                     await self._handle_task_control_callback(
                         query, choice, task_id, query_chat_id=query_chat_id,
+                        query_thread_id=query_thread_id,
                     )
+                    return
+
+                # Durable resolution + ownership validation, same as
+                # cancel/retry: try in-memory first, fall back to the
+                # persisted V1.1 row, then verify platform/chat_id/
+                # message_thread_id/session_key all match exactly before
+                # anything else runs. A callback from a different chat, a
+                # different forum topic, or a forged/foreign task_id fails
+                # closed here — no state mutation, no execution.
+                from gateway.task_router import get_task_registry, TaskApprovalStatus
+                registry = get_task_registry()
+                precheck_route = registry.resolve_for_callback(task_id)
+                if precheck_route is None:
+                    await query.answer(text="Task not found.")
+                    return
+                if not registry.validate_callback_identity(
+                    precheck_route, platform="telegram", chat_id=query_chat_id,
+                    thread_id=query_thread_id,
+                ):
+                    await query.answer(text="This action is not valid in this chat/topic.")
                     return
 
                 # First idempotency layer: pop the per-adapter marker so a
                 # second tap on the SAME button (before the registry round
-                # trip even starts) is rejected immediately.
-                if task_id not in self._task_approval_state:
+                # trip even starts) is rejected immediately. This marker is
+                # per-process in-memory only (set by send_task_approval), so
+                # it is empty after a gateway restart — a restart must NOT
+                # be treated as "already resolved" for a task that is still
+                # durably PENDING. Only fail fast here when the marker is
+                # present and already consumed by an earlier tap in THIS
+                # process, or when the durably-resolved route shows the
+                # task is no longer PENDING (already decided, by any
+                # process). The registry's approve/reject CAS below remains
+                # the sole authoritative decision either way.
+                marker_present = task_id in self._task_approval_state
+                self._task_approval_state.pop(task_id, None)
+                if not marker_present and precheck_route.status != TaskApprovalStatus.PENDING:
                     await query.answer(text="This task approval has already been resolved.")
                     return
-                self._task_approval_state.pop(task_id, None)
 
                 user_display = getattr(query.from_user, "first_name", "User")
                 decided_by = f"telegram:{caller_id}:{user_display}"
 
-                from gateway.task_router import get_task_registry
-                registry = get_task_registry()
                 # Second, authoritative idempotency layer: the registry's
                 # approve/reject only succeed out of PENDING and are
                 # lock-guarded, so a race between two taps (or a replayed
