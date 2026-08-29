@@ -193,6 +193,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                busy_policy="dispatch"),
     CommandDef("task", "Show a Telegram risk-routed task's approval/execution state", "Session",
                gateway_only=True, args_hint="<task_id>", busy_policy="dispatch"),
+    CommandDef("tasks", "Show recent risk-routed tasks for the current Telegram topic/session", "Session",
+               gateway_only=True, busy_policy="dispatch"),
     CommandDef("approve", "Approve a pending dangerous command", "Session",
                gateway_only=True, args_hint="[session|always]", busy_policy="dispatch",
                desktop="messaging"),

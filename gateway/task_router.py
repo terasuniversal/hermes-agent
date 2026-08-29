@@ -53,6 +53,7 @@ class TaskApprovalStatus(str, Enum):
     REJECTED = "rejected"
     EXECUTING = "executing"
     EXECUTED = "executed"
+    CANCELLED = "cancelled"
     # Reserved for the future /revise flow (the Telegram "Revise" button
     # already exists — see plugins/platforms/telegram/adapter.py — but its
     # callback is not wired yet; V1.1 only adds the durable state slot so
@@ -299,8 +300,9 @@ def _persist(route: TaskRoute) -> None:
 
 
 def _approval_status_for_persistence(status: "TaskApprovalStatus") -> str:
-    """Narrow the in-memory 5-value status to the durable approval_status
-    column's 4 allowed values (PENDING/APPROVED/REJECTED/REVISION_REQUESTED).
+    """Narrow the in-memory status enum to the durable approval_status
+    column's allowed values (PENDING/APPROVED/REJECTED/REVISION_REQUESTED/
+    CANCELLED).
 
     EXECUTING and EXECUTED both mean "was approved, and execution has since
     progressed" — the approval decision itself never changes once made, so
@@ -469,6 +471,7 @@ class TaskApprovalRegistry:
             route = self._tasks.get(task_id)
             if route is None or route.status != TaskApprovalStatus.APPROVED:
                 return None
+            previous_execution_status = route.execution_status
             route.status = TaskApprovalStatus.EXECUTING
             route.execution_status = "executing"
             snapshot = _copy(route)
@@ -488,14 +491,18 @@ class TaskApprovalRegistry:
             token = "unavailable"
 
         if token is None:
-            # Another process/replica already holds the durable claim.
-            # Revert the in-memory transition so this call is a clean no-op,
-            # matching the "second approval/consume never executes" contract.
+            # Another process/replica already holds the durable claim, OR
+            # (e.g. a recovery_required row) the claim token was never NULL
+            # to begin with. Revert the in-memory transition to whatever
+            # execution_status it actually had before this attempt — NOT
+            # unconditionally "not_started" — so a recovery_required task
+            # is not silently mis-flagged as fresh/never-run. Matches the
+            # "second approval/consume never executes" contract either way.
             with self._lock:
                 route = self._tasks.get(task_id)
                 if route is not None and route.status == TaskApprovalStatus.EXECUTING:
                     route.status = TaskApprovalStatus.APPROVED
-                    route.execution_status = "not_started"
+                    route.execution_status = previous_execution_status
             return None
 
         with self._lock:
@@ -562,6 +569,173 @@ class TaskApprovalRegistry:
                 task_id, exc_info=True,
             )
         return snapshot
+
+    def cancel(self, task_id: str) -> Optional[TaskRoute]:
+        """Cancel a task if it is PENDING, or APPROVED-but-not-executing.
+
+        Eligible in-memory states: PENDING, or APPROVED with
+        ``execution_status`` in {not_started, blocked_by_provider_limit,
+        recovery_required}. Explicitly NOT eligible: EXECUTING (no safe
+        cancellation infrastructure exists for an in-flight agent turn —
+        cancelling the row here without stopping the running turn would
+        just desync the two), EXECUTED, REJECTED, or already CANCELLED.
+
+        The durable ``task_persistence.cancel_task`` CAS is the ultimate
+        authority (mirrors ``consume_for_execution``'s in-memory-then-durable
+        pattern): if the durable claim fails (row changed underneath, e.g. a
+        resume won the race, or the row was reloaded after a restart with a
+        different execution_status than this process's stale copy believed),
+        the in-memory transition is reverted and this returns ``None``.
+        """
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is None:
+                return None
+            eligible = route.status == TaskApprovalStatus.PENDING or (
+                route.status == TaskApprovalStatus.APPROVED
+                and route.execution_status in (
+                    "not_started", "blocked_by_provider_limit", "recovery_required",
+                )
+            )
+            if not eligible:
+                return None
+            previous_status = route.status
+            previous_execution_status = route.execution_status
+            route.status = TaskApprovalStatus.CANCELLED
+            route.execution_status = "cancelled"
+            route.execution_claim_token = None
+            snapshot = _copy(route)
+
+        try:
+            from gateway.task_persistence import cancel_task as _durable_cancel
+
+            durable_ok = _durable_cancel(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: durable cancel_task failed for task %s — "
+                "reverting in-memory cancel to avoid diverging from the "
+                "durable row", task_id, exc_info=True,
+            )
+            durable_ok = False
+
+        if not durable_ok:
+            with self._lock:
+                route = self._tasks.get(task_id)
+                if route is not None and route.status == TaskApprovalStatus.CANCELLED:
+                    route.status = previous_status
+                    route.execution_status = previous_execution_status
+            return None
+
+        _audit("cancelled", snapshot)
+        return snapshot
+
+    def resume(self, task_id: str) -> Optional[TaskRoute]:
+        """Explicitly resume a BLOCKED_BY_PROVIDER_LIMIT or
+        RECOVERY_REQUIRED task — never automatic, always a distinct user
+        action (Retry/Resume button or command).
+
+        The originally selected agent (``route.agent``) is never altered —
+        no fallback provider/model is ever substituted here, for any risk
+        level, matching the router's HIGH/CRITICAL -> claude-sonnet-5
+        contract. Returns the snapshot with ``status=EXECUTING`` on success
+        so the caller can immediately re-dispatch it (same shape as
+        ``consume_for_execution``); returns ``None`` if the durable CAS
+        finds the row no longer eligible (already resumed by a duplicate
+        tap, already cancelled, etc.).
+        """
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is None:
+                return None
+            eligible = route.status == TaskApprovalStatus.APPROVED and (
+                route.execution_status in ("blocked_by_provider_limit", "recovery_required")
+            )
+            if not eligible:
+                return None
+
+        try:
+            from gateway.task_persistence import resume_task as _durable_resume
+
+            token = _durable_resume(task_id)
+        except Exception:
+            logger.error(
+                "task_persistence: durable resume_task failed for task %s",
+                task_id, exc_info=True,
+            )
+            token = None
+
+        if token is None:
+            # Not eligible per the durable row (duplicate Retry tap, or the
+            # row changed underneath this process) — no in-memory mutation.
+            return None
+
+        with self._lock:
+            route = self._tasks.get(task_id)
+            if route is None:
+                return None
+            route.status = TaskApprovalStatus.EXECUTING
+            route.execution_status = "executing"
+            route.execution_claim_token = token
+            snapshot = _copy(route)
+        _audit("resumed", snapshot)
+        _persist(snapshot)
+        return snapshot
+
+    def list_for_session(self, session_key: str, limit: int = 10) -> list["TaskRoute"]:
+        """Newest-first tasks for exactly one session_key (one Telegram
+        topic/DM), sourced from the durable rows so a restarted process's
+        ``/tasks`` still shows history from before the restart.
+
+        Isolation is enforced entirely by the exact ``session_key`` match in
+        ``task_persistence.list_tasks_for_session`` — the same session_key
+        every task in this topic/session was created with (see
+        ``gateway.session.build_telegram_topic_session_key``). A different
+        chat_id or thread_id produces a different session_key string, so
+        this can never return another topic's or another chat's tasks.
+        """
+        try:
+            from gateway.task_persistence import list_tasks_for_session
+
+            rows = list_tasks_for_session(session_key, limit=limit)
+        except Exception:
+            logger.error(
+                "task_persistence: list_tasks_for_session failed for "
+                "session %s", session_key, exc_info=True,
+            )
+            return []
+
+        routes: list[TaskRoute] = []
+        for row in rows:
+            try:
+                routes.append(TaskRoute(
+                    task_id=row["task_id"],
+                    session_key=row["session_key"],
+                    chat_id=row["chat_id"],
+                    thread_id=row["message_thread_id"] or "",
+                    user_id=row.get("user_id") or "",
+                    request_text=row["request_text"],
+                    risk=RiskLevel(row["risk_level"]),
+                    agent=AgentSelection(
+                        provider=row["selected_provider"], model=row["selected_model"]
+                    ),
+                    status=TaskApprovalStatus(row["approval_status"]),
+                    created_at=row["created_at"],
+                    decided_at=row.get("approved_at") or row.get("rejected_at"),
+                    decided_by=row.get("decided_by"),
+                    executed_at=row.get("executed_at"),
+                    execution_status=row["execution_status"],
+                    prompt_sent=bool(row.get("prompt_sent")),
+                    dedupe_key=row.get("dedupe_key"),
+                    execution_claim_token=row.get("execution_claim_token"),
+                ))
+            except (ValueError, KeyError):
+                logger.error(
+                    "task_persistence: skipping malformed row for task %s "
+                    "while listing session %s",
+                    row.get("task_id", "?"), session_key, exc_info=True,
+                )
+                continue
+        return routes
 
     def load_from_persistence(self) -> int:
         """Startup recovery: rebuild in-memory state from durable rows.

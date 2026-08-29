@@ -17198,6 +17198,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "deny": self._handle_deny_command,
                 "pause": self._handle_pause_command,
                 "task": self._handle_task_status_command,
+                "tasks": self._handle_tasks_list_command,
                 "agents": self._handle_agents_command,
                 "background": self._handle_background_command,
                 "kanban": self._handle_kanban_command,
@@ -17282,16 +17283,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row.get("created_at") or 0))
             updated = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row.get("updated_at") or 0))
             topic = row.get("message_thread_id") or "general"
-            return (
-                f"*Task:* `{task_id}`\n"
-                f"*Risk:* {row.get('risk_level', '?').upper()}\n"
-                f"*Provider/model:* {row.get('selected_provider')} / {row.get('selected_model')}\n"
-                f"*Approval state:* {row.get('approval_status')}\n"
-                f"*Execution state:* {row.get('execution_status')}\n"
-                f"*Chat/topic:* `{row.get('chat_id')}` / `{topic}`\n"
-                f"*Created:* {created}\n"
-                f"*Updated:* {updated}"
+            lines = [
+                f"*Task:* `{task_id}`",
+                f"*Risk:* {row.get('risk_level', '?').upper()}",
+                f"*Provider/model:* {row.get('selected_provider')} / {row.get('selected_model')}",
+                f"*Approval state:* {row.get('approval_status')}",
+                f"*Execution state:* {row.get('execution_status')}",
+            ]
+            reason = self._task_status_reason(row.get("execution_status"))
+            if reason:
+                lines.append(f"*Reason:* {reason}")
+            lines.extend([
+                f"*Chat/topic:* `{row.get('chat_id')}` / `{topic}`",
+                f"*Created:* {created}",
+                f"*Updated:* {updated}",
+            ])
+            text = "\n".join(lines)
+            sent = await self._maybe_send_task_control_buttons(
+                event, task_id,
+                approval_status=row.get("approval_status"),
+                execution_status=row.get("execution_status"),
+                chat_id=row.get("chat_id"),
+                text=text,
             )
+            return None if sent else text
 
         from gateway.task_router import get_task_registry
 
@@ -17299,15 +17314,143 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if route is None:
             return f"No task found with id `{task_id}`."
         created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(route.created_at))
-        return (
-            f"*Task:* `{task_id}` (in-memory only — not yet persisted)\n"
-            f"*Risk:* {route.risk.value.upper()}\n"
-            f"*Provider/model:* {route.agent.provider} / {route.agent.model}\n"
-            f"*Approval state:* {route.status.value}\n"
-            f"*Execution state:* {route.execution_status}\n"
-            f"*Chat/topic:* `{route.chat_id}` / `{route.thread_id or 'general'}`\n"
-            f"*Created:* {created}"
+        lines = [
+            f"*Task:* `{task_id}` (in-memory only — not yet persisted)",
+            f"*Risk:* {route.risk.value.upper()}",
+            f"*Provider/model:* {route.agent.provider} / {route.agent.model}",
+            f"*Approval state:* {route.status.value}",
+            f"*Execution state:* {route.execution_status}",
+        ]
+        reason = self._task_status_reason(route.execution_status)
+        if reason:
+            lines.append(f"*Reason:* {reason}")
+        lines.extend([
+            f"*Chat/topic:* `{route.chat_id}` / `{route.thread_id or 'general'}`",
+            f"*Created:* {created}",
+        ])
+        return "\n".join(lines)
+
+    async def _maybe_send_task_control_buttons(
+        self, event: MessageEvent, task_id: str, *,
+        approval_status: Optional[str], execution_status: Optional[str],
+        chat_id, text: str,
+    ) -> bool:
+        """Send `/task` status via the Telegram adapter with [Cancel]/
+        [Retry/Resume] buttons when eligible; returns True if it sent the
+        richer reply (caller should not also return the plain-text string).
+
+        Eligibility here is a display-only mirror of the registry's actual
+        atomic gates (``TaskApprovalRegistry.cancel``/``.resume``) — even if
+        this check is stale by the time a button is tapped, the callback
+        handler re-verifies eligibility durably before mutating anything,
+        so a wrongly-shown button just becomes a harmless no-op tap, never
+        an unsafe transition.
+        """
+        source = getattr(event, "source", None)
+        if source is None or source.platform != Platform.TELEGRAM:
+            return False
+
+        cancellable_execution = ("not_started", "blocked_by_provider_limit", "recovery_required")
+        show_cancel = approval_status == "pending" or (
+            approval_status == "approved" and execution_status in cancellable_execution
         )
+        show_retry = approval_status == "approved" and execution_status in (
+            "blocked_by_provider_limit", "recovery_required",
+        )
+        if not (show_cancel or show_retry):
+            return False
+
+        try:
+            adapter = self._adapter_for_source(source)
+            send_fn = getattr(adapter, "send_task_control_status", None)
+            if not callable(send_fn):
+                return False
+            result = await send_fn(
+                chat_id=str(chat_id or source.chat_id or ""),
+                thread_id=str(getattr(source, "thread_id", None) or "") or None,
+                text=text,
+                task_id=task_id,
+                show_cancel=show_cancel,
+                show_retry=show_retry,
+            )
+            return bool(getattr(result, "success", False))
+        except Exception:
+            logger.error(
+                "task_router: failed to send /task control buttons for %s",
+                task_id, exc_info=True,
+            )
+            return False
+
+    @staticmethod
+    def _task_status_reason(execution_status: Optional[str]) -> Optional[str]:
+        """Human-readable failure/block explanation for `/task` and `/tasks`.
+
+        Read-only lookup table, no state mutation. Kept narrow on purpose:
+        this is a display label, not a place to infer or invent detail
+        beyond what the execution_status value itself already recorded.
+        """
+        reasons = {
+            "blocked_by_provider_limit": (
+                "Claude provider/session quota limit — resumable, use "
+                "Retry/Resume (no automatic fallback model)."
+            ),
+            "recovery_required": (
+                "Gateway restarted while this task was executing — the "
+                "previous run's outcome is unknown. Requires explicit "
+                "Resume before it will run again."
+            ),
+            "failed": "Execution failed (see gateway logs for detail).",
+            "rejected": "Rejected — will not run.",
+            "cancelled": "Cancelled — will not run.",
+        }
+        return reasons.get(execution_status or "")
+
+    async def _handle_tasks_list_command(self, event: MessageEvent):
+        """`/tasks` — recent tasks for the CURRENT Telegram topic/session only.
+
+        Isolation: the session_key passed to
+        ``TaskApprovalRegistry.list_for_session`` is derived the exact same
+        way as task creation (`gateway.session.build_telegram_topic_session_key`
+        on this event's chat_id/thread_id) and the durable query is an exact
+        string match on that session_key — a different chat or a different
+        forum topic thread produces a different session_key and can never
+        appear here. Newest-first, capped at 10, current topic/session only.
+        """
+        source = getattr(event, "source", None)
+        if source is None or source.platform != Platform.TELEGRAM:
+            return "`/tasks` is only available on Telegram."
+
+        from gateway.session import build_telegram_topic_session_key
+        from gateway.task_router import get_task_registry
+
+        session_key = build_telegram_topic_session_key(
+            source.chat_id, getattr(source, "thread_id", None)
+        )
+        try:
+            routes = await asyncio.to_thread(
+                get_task_registry().list_for_session, session_key, 10
+            )
+        except Exception:
+            logger.error("task_router: /tasks lookup failed for session %s", session_key, exc_info=True)
+            return "Failed to load tasks for this topic."
+
+        if not routes:
+            return "No tasks recorded for this topic yet."
+
+        lines = [f"*Recent tasks* (this topic, newest first, max 10):\n"]
+        for route in routes:
+            short_id = route.task_id[:8]
+            summary = (route.request_text or "").replace("\n", " ").strip()
+            if len(summary) > 60:
+                summary = summary[:60] + "…"
+            updated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(route.created_at))
+            lines.append(
+                f"`{short_id}` — {summary or '(empty request)'}\n"
+                f"  risk={route.risk.value} approval={route.status.value} "
+                f"execution={route.execution_status}\n"
+                f"  {route.agent.provider}/{route.agent.model} · {updated}"
+            )
+        return "\n\n".join(lines)
 
     async def _busy_start_command(self, event: MessageEvent, quick_key: str, source):
         # Telegram sends /start for bot launches/deep-links. Treat it as a
@@ -18372,6 +18515,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "task":
             return await self._handle_task_status_command(event)
+
+        if canonical == "tasks":
+            return await self._handle_tasks_list_command(event)
 
         if canonical == "new":
             if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
@@ -20042,6 +20188,51 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             logger.error(
                 "task_router: approved task %s failed during resumed execution",
+                task_id, exc_info=True,
+            )
+            registry.mark_executed(task_id, success=False)
+
+    async def _resume_retried_telegram_task(self, task_id: str) -> None:
+        """Re-dispatch a task after an explicit Retry/Resume button tap.
+
+        Mirrors ``_resume_approved_telegram_task`` exactly, except the
+        durable claim was already taken by ``TaskApprovalRegistry.resume``
+        (called from the adapter's ``tr:retry:`` callback handler) rather
+        than by ``consume_for_execution`` — this method only re-injects the
+        already-EXECUTING route as an inbound turn. The task's originally
+        selected agent/model is used unchanged (no fallback is ever
+        substituted on resume, for any risk level).
+        """
+        from gateway.task_router import get_task_registry, TaskApprovalStatus
+
+        registry = get_task_registry()
+        route = registry.get(task_id)
+        if route is None or route.status != TaskApprovalStatus.EXECUTING:
+            logger.warning(
+                "task_router: retry re-dispatch requested for task %s but "
+                "it is not EXECUTING (resume was not granted or already "
+                "consumed)", task_id,
+            )
+            return
+
+        chat_type = "dm" if not str(route.chat_id).startswith("-") else "group"
+        event = MessageEvent(
+            text=route.request_text,
+            source=SessionSource(
+                platform=Platform.TELEGRAM,
+                chat_id=route.chat_id,
+                user_id=route.user_id,
+                chat_type=chat_type,
+                thread_id=route.thread_id or None,
+            ),
+            message_id=f"task-router-retry-{route.task_id}",
+            metadata={"task_router_resume_task_id": route.task_id},
+        )
+        try:
+            await self._handle_message(event)
+        except Exception:
+            logger.error(
+                "task_router: retried task %s failed during resumed execution",
                 task_id, exc_info=True,
             )
             registry.mark_executed(task_id, success=False)
