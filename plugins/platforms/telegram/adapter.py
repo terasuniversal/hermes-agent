@@ -6440,6 +6440,133 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_slash_confirm failed: %s", self.name, _redact_telegram_error_text(e))
             return SendResult(success=False, error=_redact_telegram_error_text(e))
 
+    async def _handle_task_control_callback(
+        self, query, choice: str, task_id: str, *, query_chat_id,
+    ) -> None:
+        """Handle `tr:cancel:<task_id>` / `tr:retry:<task_id>` button taps.
+
+        Ownership/scope check: the task's recorded chat_id (from the
+        registry/durable row) must match the chat this callback arrived on
+        — a button rendered in one chat can never cancel/retry a task that
+        belongs to a different chat, even if a task_id were guessed or
+        replayed cross-chat. Duplicate-callback protection is the same
+        atomic-CAS pattern as approve/reject: ``registry.cancel``/
+        ``registry.resume`` only succeed once; a second tap (or a race
+        between Cancel and Retry) resolves to a clean no-op for the loser.
+        """
+        from gateway.task_router import get_task_registry
+
+        registry = get_task_registry()
+        route = registry.get(task_id)
+        if route is None:
+            await query.answer(text="Task not found.")
+            return
+
+        if query_chat_id is not None and str(route.chat_id) != str(query_chat_id):
+            # Never let a callback from a different chat mutate this task —
+            # scope/ownership check, independent of the authorization gate
+            # already applied by the caller.
+            await query.answer(text="This task does not belong to this chat.")
+            return
+
+        user_display = getattr(query.from_user, "first_name", "User")
+
+        if choice == "cancel":
+            result = registry.cancel(task_id)
+            if result is None:
+                await query.answer(text="⌛ No longer cancellable (already running/finished).")
+                return
+            await query.answer(text="🛑 Cancelled")
+            try:
+                await query.edit_message_text(
+                    text=self.format_message(
+                        f"🛑 *Cancelled* by {user_display}. This task will not run."
+                    ),
+                    parse_mode=ParseMode.MARKDOWN_V2,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+            return
+
+        # choice == "retry"
+        result = registry.resume(task_id)
+        if result is None:
+            await query.answer(text="⌛ Not eligible to resume right now.")
+            return
+        await query.answer(text="▶️ Resuming")
+        try:
+            await query.edit_message_text(
+                text=self.format_message(
+                    f"▶️ *Resuming* (requested by {user_display}) — running with "
+                    f"{result.agent.provider}/{result.agent.model}."
+                ),
+                parse_mode=ParseMode.MARKDOWN_V2,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+
+        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        resume_fn = getattr(runner, "_resume_retried_telegram_task", None)
+        if callable(resume_fn):
+            try:
+                await resume_fn(task_id)
+            except Exception:
+                logger.error(
+                    "[%s] Failed to re-dispatch resumed task %s",
+                    self.name, task_id, exc_info=True,
+                )
+
+    async def send_task_control_status(
+        self, chat_id: str, thread_id: Optional[str], text: str, task_id: str,
+        *, show_cancel: bool, show_retry: bool,
+    ) -> SendResult:
+        """Render a `/task` status reply, with [Cancel]/[Retry/Resume]
+        buttons only when the task is actually eligible for that action.
+
+        Buttons remain bound to the chat/thread they were requested in
+        (normal Telegram reply semantics — no cross-chat delivery), and the
+        callback handler (``_handle_task_control_callback``) independently
+        re-verifies task ownership/chat scope and applies the same atomic
+        duplicate-callback protection as approve/reject before mutating
+        anything. This method itself performs no state mutation.
+        """
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            rows = []
+            button_row = []
+            if show_cancel:
+                button_row.append(
+                    InlineKeyboardButton("🛑 Cancel", callback_data=f"tr:cancel:{task_id}")
+                )
+            if show_retry:
+                button_row.append(
+                    InlineKeyboardButton("▶️ Retry/Resume", callback_data=f"tr:retry:{task_id}")
+                )
+            if button_row:
+                rows.append(button_row)
+            keyboard = InlineKeyboardMarkup(rows) if rows else None
+
+            kwargs: Dict[str, Any] = {
+                "chat_id": normalize_telegram_chat_id(chat_id),
+                "text": self.format_message(text),
+                "parse_mode": ParseMode.MARKDOWN_V2,
+                **self._link_preview_kwargs(),
+            }
+            if keyboard is not None:
+                kwargs["reply_markup"] = keyboard
+            if thread_id:
+                kwargs.update(
+                    self._thread_kwargs_for_send(chat_id, thread_id, {"thread_id": thread_id})
+                )
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_task_control_status failed: %s", self.name, _redact_telegram_error_text(e))
+            return SendResult(success=False, error=_redact_telegram_error_text(e))
+
     async def send_task_approval(
         self, chat_id: str, task_id: str, request_text: str, risk: str,
         session_key: str, environment: str = "local", reason: str = "",
@@ -7478,7 +7605,7 @@ class TelegramAdapter(BasePlatformAdapter):
         if data.startswith("tr:"):
             parts = data.split(":", 2)
             if len(parts) == 3:
-                choice = parts[1]  # approve, reject
+                choice = parts[1]  # approve, reject, revise, cancel, retry
                 task_id = parts[2]
 
                 # Only authorized users may decide a paused task.
@@ -7491,6 +7618,12 @@ class TelegramAdapter(BasePlatformAdapter):
                     user_name=query_user_name,
                 ):
                     await query.answer(text="⛔ You are not authorized to decide this task.")
+                    return
+
+                if choice in ("cancel", "retry"):
+                    await self._handle_task_control_callback(
+                        query, choice, task_id, query_chat_id=query_chat_id,
+                    )
                     return
 
                 # First idempotency layer: pop the per-adapter marker so a

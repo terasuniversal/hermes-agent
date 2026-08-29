@@ -290,6 +290,110 @@ def mark_blocked_by_provider_limit(task_id: str) -> None:
         )
 
 
+# execution_status values from which a task may be resumed. Both mean
+# "approved, not currently executing, and safe to re-claim" — the durable
+# CAS below is the single source of truth for eligibility, not any
+# in-memory check alone.
+_RESUMABLE_EXECUTION_STATUSES = ("blocked_by_provider_limit", RECOVERY_REQUIRED)
+
+# execution_status values from which a task may be cancelled while still
+# APPROVED (i.e. not currently executing).
+_CANCELLABLE_APPROVED_EXECUTION_STATUSES = (
+    "not_started",
+    "blocked_by_provider_limit",
+    RECOVERY_REQUIRED,
+)
+
+CANCELLED = "cancelled"
+
+
+def cancel_task(task_id: str) -> bool:
+    """Atomically cancel a task if — and only if — it is currently:
+
+      - PENDING approval, or
+      - APPROVED but not executing (not_started / blocked_by_provider_limit
+        / recovery_required)
+
+    A single UPDATE with the eligibility check in its WHERE clause is the
+    compare-and-set: a task that is EXECUTING, already EXECUTED, REJECTED,
+    or already CANCELLED matches zero rows and this returns False — the
+    caller must treat False as "not eligible", never retry as if it always
+    succeeds. This mirrors the ``claim_execution`` CAS pattern exactly, so
+    two concurrent Cancel taps (or a Cancel racing a Retry) can affect the
+    row at most once between them.
+    """
+    now = time.time()
+    placeholders = ",".join("?" for _ in _CANCELLABLE_APPROVED_EXECUTION_STATUSES)
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            f"""UPDATE telegram_task_routes
+                SET approval_status='cancelled', execution_status='cancelled',
+                    execution_claim_token=NULL, updated_at=?
+                WHERE task_id=?
+                  AND (
+                    approval_status='pending'
+                    OR (approval_status='approved' AND execution_status IN ({placeholders}))
+                  )""",
+            (now, task_id, *_CANCELLABLE_APPROVED_EXECUTION_STATUSES),
+        )
+        return cursor.rowcount > 0
+
+
+def resume_task(task_id: str) -> Optional[str]:
+    """Atomically resume a BLOCKED_BY_PROVIDER_LIMIT or RECOVERY_REQUIRED task.
+
+    Returns a fresh execution claim token on success, or ``None`` if the row
+    is not currently eligible (approval_status != 'approved', or
+    execution_status not in the resumable set) — including the case where a
+    concurrent Retry tap already won the race. Deliberately a distinct CAS
+    from ``claim_execution``: a RECOVERY_REQUIRED row still carries the
+    *previous* (now-stale) execution_claim_token from the crashed run, so
+    ``claim_execution``'s ``execution_claim_token IS NULL`` guard would never
+    match it. This function's WHERE clause checks execution_status instead
+    and always issues a brand-new token, overwriting the stale one — the old
+    token can never be reused to claim a second execution.
+
+    Never changes ``selected_provider``/``selected_model`` — no fallback is
+    ever substituted on resume, for any risk level.
+    """
+    token = uuid.uuid4().hex
+    pid, started = _owner_stamp()
+    now = time.time()
+    placeholders = ",".join("?" for _ in _RESUMABLE_EXECUTION_STATUSES)
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            f"""UPDATE telegram_task_routes
+                SET execution_status='executing', execution_claim_token=?,
+                    owner_pid=?, owner_started_at=?, updated_at=?
+                WHERE task_id=? AND approval_status='approved'
+                  AND execution_status IN ({placeholders})""",
+            (token, pid, started, now, task_id, *_RESUMABLE_EXECUTION_STATUSES),
+        )
+        if cursor.rowcount == 0:
+            return None
+    return token
+
+
+def list_tasks_for_session(session_key: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Return up to ``limit`` most recent tasks for exactly this session_key.
+
+    ``session_key`` already encodes platform + chat + topic/thread (see
+    ``gateway.session.build_telegram_topic_session_key``), so this query is
+    the isolation boundary: a CRM-topic session_key can never return a
+    Design-topic or a different chat's rows, because the WHERE clause is an
+    exact string match on the full session_key, not a prefix or chat-only
+    match.
+    """
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT * FROM telegram_task_routes WHERE session_key=? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (session_key, int(limit)),
+        )
+        columns = [d[0] for d in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
 def get_task_row(task_id: str) -> Optional[Dict[str, Any]]:
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
