@@ -36,10 +36,20 @@ _AUDIT_TEXT_PREVIEW_CHARS = 200
 # never evaluated, executed, or interpolated into a shell/SQL/format string.
 # Bilingual (Malay + English) to match the examples in the task brief.
 
+# Bounded filler allowance (up to 4 short adjective/descriptor words) between
+# the verb+article and the target noun, so real phrasing like "Generate a
+# simple square image" or "Create a nice looking poster" still matches. The
+# word count is capped (not unbounded ``.*``) to avoid drifting into
+# unrelated coding text that merely mentions "image" elsewhere in a long
+# message — see live regression task 5b0511bd9a464958bcfa1332ed578b45, where
+# the un-bounded-adjective gap caused a false negative and let an IMAGE
+# request fall through to the coding-risk router.
+_FILLER = r"(?:[a-zA-Z][\w-]*\s+){0,4}"
+
 _IMAGE_GENERATE_PATTERNS = [
     r"\bbuat\s+(poster|design|reka\s?bentuk|mockup|banner|tshirt|t-shirt|sijil|gambar)\b",
-    r"\bgenerate\s+(a\s+|an\s+)?(image|poster|mockup|design|banner|graphic|picture)\b",
-    r"\bcreate\s+(a\s+|an\s+)?(image|poster|mockup|design|banner|graphic|picture)\b",
+    r"\bgenerate\s+(?:a\s+|an\s+)?" + _FILLER + r"(image|poster|mockup|design|banner|graphic|picture)\b",
+    r"\bcreate\s+(?:a\s+|an\s+)?" + _FILLER + r"(image|poster|mockup|design|banner|graphic|picture)\b",
     r"\bdesign\s+(a\s+|an\s+)?(tshirt|t-shirt|poster|banner|flyer|logo)\b",
     r"\bmockup\b",
     r"\bsocial\s+media\s+poster\b",
@@ -176,6 +186,8 @@ class ImageTaskRoute:
     created_at: float = field(default_factory=time.time)
     dedupe_key: Optional[str] = None
     execution_claim_token: Optional[str] = None
+    task_type: str = "IMAGE"
+    provider: Optional[str] = None
 
 
 def _copy(route: ImageTaskRoute) -> ImageTaskRoute:
@@ -210,6 +222,8 @@ def _persist(route: ImageTaskRoute) -> None:
             result_image_path=route.result_image_path,
             error_message=route.error_message,
             created_at=route.created_at,
+            task_type=route.task_type,
+            provider=route.provider,
         )
     except Exception:
         logger.error("image_task_router: persist failed for %s", route.task_id, exc_info=True)
@@ -244,6 +258,8 @@ def _route_from_row(row: Dict[str, Any]) -> Optional[ImageTaskRoute]:
             created_at=row.get("created_at") or time.time(),
             dedupe_key=row.get("dedupe_key"),
             execution_claim_token=row.get("execution_claim_token"),
+            task_type=row.get("task_type") or "IMAGE",
+            provider=row.get("provider"),
         )
     except (KeyError, TypeError):
         logger.warning("image_task_router: malformed durable row skipped: %r", row.get("task_id"))
@@ -372,11 +388,31 @@ class ImageTaskRegistry:
         _audit("claimed", snapshot)
         return snapshot
 
-    def mark_ready(self, task_id: str, *, result_image_path: str) -> Optional[ImageTaskRoute]:
+    def mark_ready(
+        self, task_id: str, *, result_image_path: str, provider: Optional[str] = None,
+    ) -> Optional[ImageTaskRoute]:
+        # Fail-closed: never persist a coding-agent identifier as the
+        # image provider, even if a caller passes one by mistake. This is
+        # the in-memory-registry counterpart to the persistence-layer
+        # ValueError guard in image_task_persistence.upsert_image_task —
+        # here it degrades to "record no provider" rather than raising,
+        # since mark_ready runs on the result-delivery path and must not
+        # block delivering the (already-generated) image to the user.
+        if provider is not None and provider.strip().lower() in (
+            "openai-codex", "anthropic", "claude",
+        ):
+            logger.error(
+                "image_task_router: refusing to record coding-agent "
+                "provider %r on IMAGE task %s — recording no provider "
+                "instead", provider, task_id,
+            )
+            provider = None
         try:
             from gateway.image_task_persistence import mark_ready as durable_mark_ready
 
-            ok = durable_mark_ready(task_id, result_image_path=result_image_path)
+            ok = durable_mark_ready(
+                task_id, result_image_path=result_image_path, provider=provider,
+            )
         except Exception:
             ok = False
         with self._lock:
@@ -386,6 +422,8 @@ class ImageTaskRegistry:
                 route.result_image_path = result_image_path
                 route.error_message = None
                 route.execution_claim_token = None
+                if provider is not None:
+                    route.provider = provider
                 snapshot = _copy(route)
             else:
                 snapshot = None

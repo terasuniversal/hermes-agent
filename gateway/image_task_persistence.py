@@ -94,9 +94,23 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             ready_at REAL,
             failed_at REAL,
             owner_pid INTEGER,
-            owner_started_at INTEGER
+            owner_started_at INTEGER,
+            task_type TEXT NOT NULL DEFAULT 'IMAGE',
+            provider TEXT
         )"""
     )
+    # Additive migration for rows created before task_type/provider existed
+    # (pre-fix V2 rows) — ALTER TABLE ADD COLUMN is a no-op error we swallow
+    # when the column is already present, matching the existing
+    # gateway.delivery_ledger migration convention.
+    for _ddl in (
+        "ALTER TABLE telegram_image_tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'IMAGE'",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN provider TEXT",
+    ):
+        try:
+            conn.execute(_ddl)
+        except sqlite3.OperationalError:
+            pass
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tit_dedupe ON telegram_image_tasks(dedupe_key)"
     )
@@ -149,6 +163,15 @@ def _owner_alive(pid: Any, started_at: Any) -> bool:
         return False
 
 
+# Task-type/provider isolation: the IMAGE lane must never persist a coding
+# agent's provider identifier. Defense-in-depth against a bug elsewhere
+# accidentally writing a coding provider into an IMAGE row (this is exactly
+# the class of bug the live regression reported: task_id proved the
+# CODING-risk table wrote a row for image-classified text — this guard
+# additionally hard-blocks the IMAGE table itself from ever recording one).
+_FORBIDDEN_IMAGE_PROVIDERS = frozenset({"openai-codex", "anthropic", "claude"})
+
+
 def upsert_image_task(
     *,
     task_id: str,
@@ -171,12 +194,31 @@ def upsert_image_task(
     created_at: Optional[float] = None,
     ready_at: Optional[float] = None,
     failed_at: Optional[float] = None,
+    task_type: str = "IMAGE",
+    provider: Optional[str] = None,
 ) -> None:
-    """Best-effort durable upsert. Never raises to the caller — mirrors the
-    ``gateway.task_persistence`` / ``gateway.delivery_ledger`` contract:
-    persistence is additive safety, not a dependency the in-memory image
-    task flow can be blocked by.
+    """Best-effort durable upsert. Never raises to the caller for storage/
+    connectivity failures — mirrors the ``gateway.task_persistence`` /
+    ``gateway.delivery_ledger`` contract: persistence is additive safety,
+    not a dependency the in-memory image task flow can be blocked by.
+
+    ``task_type`` is always ``"IMAGE"`` for this table — the coding-risk
+    lane persists to a completely separate table
+    (``gateway.task_persistence``). ``provider`` records the actual image
+    provider used (e.g. ``"fal"``) or stays ``None`` while pending/unknown.
+
+    Exception: a coding-agent ``provider`` value IS a raised ``ValueError``,
+    deliberately not swallowed — this is a programming-error guard, not a
+    storage failure, and must be loud. Callers that already wrap this in a
+    broad ``try/except`` (e.g. ``image_task_router._persist``) still fail
+    safe: the bad row is simply never written.
     """
+    if provider is not None and provider.strip().lower() in _FORBIDDEN_IMAGE_PROVIDERS:
+        raise ValueError(
+            f"refusing to persist coding-agent provider {provider!r} on an "
+            f"IMAGE task ({task_id}) — IMAGE tasks must never record "
+            f"openai-codex/anthropic/claude as their provider"
+        )
     now = time.time()
     created_at = created_at if created_at is not None else now
     try:
@@ -187,8 +229,8 @@ def upsert_image_task(
                     user_id, dedupe_key, request_text, improved_prompt,
                     operation, aspect_ratio, output_format, source_image_path,
                     brand_context, status, result_image_path, error_message,
-                    created_at, updated_at, ready_at, failed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, updated_at, ready_at, failed_at, task_type, provider
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status=excluded.status,
                     improved_prompt=COALESCE(excluded.improved_prompt, telegram_image_tasks.improved_prompt),
@@ -196,14 +238,15 @@ def upsert_image_task(
                     error_message=COALESCE(excluded.error_message, telegram_image_tasks.error_message),
                     updated_at=excluded.updated_at,
                     ready_at=COALESCE(excluded.ready_at, telegram_image_tasks.ready_at),
-                    failed_at=COALESCE(excluded.failed_at, telegram_image_tasks.failed_at)
+                    failed_at=COALESCE(excluded.failed_at, telegram_image_tasks.failed_at),
+                    provider=COALESCE(excluded.provider, telegram_image_tasks.provider)
                 """,
                 (
                     task_id, platform, chat_id, message_thread_id, session_key,
                     user_id, dedupe_key, request_text, improved_prompt,
                     operation, aspect_ratio, output_format, source_image_path,
                     brand_context, status, result_image_path, error_message,
-                    created_at, now, ready_at, failed_at,
+                    created_at, now, ready_at, failed_at, task_type, provider,
                 ),
             )
     except Exception:
@@ -284,16 +327,25 @@ def claim_execution(task_id: str) -> Optional[str]:
         return None
 
 
-def mark_ready(task_id: str, *, result_image_path: str) -> bool:
+def mark_ready(
+    task_id: str, *, result_image_path: str, provider: Optional[str] = None,
+) -> bool:
+    if provider is not None and provider.strip().lower() in _FORBIDDEN_IMAGE_PROVIDERS:
+        raise ValueError(
+            f"refusing to persist coding-agent provider {provider!r} on an "
+            f"IMAGE task ({task_id}) — IMAGE tasks must never record "
+            f"openai-codex/anthropic/claude as their provider"
+        )
     now = time.time()
     try:
         with _DB_LOCK, _transaction() as conn:
             cur = conn.execute(
                 """UPDATE telegram_image_tasks
                    SET status='ready', result_image_path=?, error_message=NULL,
-                       execution_claim_token=NULL, updated_at=?, ready_at=?
+                       execution_claim_token=NULL, updated_at=?, ready_at=?,
+                       provider=COALESCE(?, provider)
                    WHERE task_id=? AND status='generating'""",
-                (result_image_path, now, now, task_id),
+                (result_image_path, now, now, provider, task_id),
             )
             return cur.rowcount == 1
     except Exception:
