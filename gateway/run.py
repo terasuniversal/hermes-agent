@@ -12235,6 +12235,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 exc_info=True,
             )
 
+        # IMAGE task lane recovery — separate registry, separate table, same
+        # never-auto-resume contract (see gateway/image_task_persistence.py).
+        try:
+            from gateway.image_task_router import get_image_task_registry
+
+            await asyncio.to_thread(get_image_task_registry().load_from_persistence)
+        except Exception:
+            logger.error(
+                "image_task_router: startup recovery of persisted image "
+                "tasks failed; continuing startup without it",
+                exc_info=True,
+            )
+
         claimed = await self._claim_pending_obligations()
 
         async def _boot_sends() -> None:
@@ -17258,6 +17271,34 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             "in-flight work finishes normally. Use `/pause off` to resume."
         )
 
+    async def _image_task_status_text(self, task_id: str) -> Optional[str]:
+        """Read-only `/task` fallback for an IMAGE-lane task_id. Returns
+        None when no image task matches (caller falls through to the
+        existing 'No task found' message).
+        """
+        try:
+            from gateway.image_task_router import get_image_task_registry
+
+            route = await asyncio.to_thread(
+                get_image_task_registry().resolve_for_callback, task_id
+            )
+        except Exception:
+            logger.debug("image_task_router: /task lookup failed for %s", task_id, exc_info=True)
+            return None
+        if route is None:
+            return None
+        created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(route.created_at))
+        lines = [
+            f"*Image task:* `{task_id}`",
+            f"*Operation:* {route.operation}",
+            f"*Status:* {route.status}",
+            f"*Chat/topic:* `{route.chat_id}` / `{route.thread_id or 'general'}`",
+            f"*Created:* {created}",
+        ]
+        if route.error_message:
+            lines.append(f"*Reason:* {route.error_message}")
+        return "\n".join(lines)
+
     async def _handle_task_status_command(self, event: MessageEvent):
         """`/task <task_id>` — read-only status for a risk-routed task.
 
@@ -17312,6 +17353,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         route = get_task_registry().get(task_id)
         if route is None:
+            image_text = await self._image_task_status_text(task_id)
+            if image_text is not None:
+                return image_text
             return f"No task found with id `{task_id}`."
         created = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(route.created_at))
         lines = [
@@ -17432,9 +17476,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
         except Exception:
             logger.error("task_router: /tasks lookup failed for session %s", session_key, exc_info=True)
-            return "Failed to load tasks for this topic."
+            routes = []
 
-        if not routes:
+        try:
+            from gateway.image_task_router import get_image_task_registry
+
+            image_routes = await asyncio.to_thread(
+                get_image_task_registry().list_for_session, session_key, 10
+            )
+        except Exception:
+            logger.error("image_task_router: /tasks image lookup failed for session %s", session_key, exc_info=True)
+            image_routes = []
+
+        if not routes and not image_routes:
             return "No tasks recorded for this topic yet."
 
         lines = [f"*Recent tasks* (this topic, newest first, max 10):\n"]
@@ -17450,6 +17504,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 f"execution={route.execution_status}\n"
                 f"  {route.agent.provider}/{route.agent.model} · {updated}"
             )
+
+        if image_routes:
+            lines.append("\n*Recent image tasks* (this topic, newest first, max 10):\n")
+            for iroute in image_routes:
+                short_id = iroute.task_id[:8]
+                summary = (iroute.request_text or "").replace("\n", " ").strip()
+                if len(summary) > 60:
+                    summary = summary[:60] + "…"
+                updated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(iroute.created_at))
+                lines.append(
+                    f"`{short_id}` — {summary or '(empty request)'} [{iroute.operation}]\n"
+                    f"  status={iroute.status} · {updated}"
+                )
         return "\n\n".join(lines)
 
     async def _busy_start_command(self, event: MessageEvent, quick_key: str, source):
@@ -19963,6 +20030,190 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return source
 
     # ------------------------------------------------------------------
+    # Telegram IMAGE task router (gateway/image_task_router.py)
+    #
+    # Classifies an inbound Telegram turn as an IMAGE task (generate or
+    # edit) BEFORE the coding-risk router gets a look, so image work is
+    # structurally incapable of routing to Codex or Claude. Scoped to
+    # Telegram only. Dispatches synchronously against the active
+    # agent.image_gen_registry provider — no coding-agent tool loop.
+    # ------------------------------------------------------------------
+
+    async def _route_telegram_image_task(
+        self, *, source, session_key: str, message_text: str, event,
+    ) -> bool:
+        """Return True when this turn was handled as an IMAGE task and the
+        caller MUST NOT proceed to the coding-risk router or ``_run_agent``.
+        """
+        if source.platform != Platform.TELEGRAM:
+            return False
+        if getattr(event, "internal", False):
+            return False
+
+        from gateway.image_task_router import is_image_task
+
+        media_urls = list(getattr(event, "media_urls", None) or [])
+        has_attachment = bool(media_urls)
+        topic_name = getattr(source, "chat_topic", None)
+
+        _image_classified = is_image_task(
+            message_text, has_attachment=has_attachment, topic_name=topic_name
+        )
+        # TEMPORARY debug trace (task 5b0511bd9a464958bcfa1332ed578b45 root
+        # cause investigation) — no secrets/tokens, no full prompt text.
+        logger.info(
+            "IMAGE_ROUTE_TRACE stage=image_gate task_type=%s provider=none "
+            "model=none generic_router_called=false image_router_called=%s",
+            "IMAGE" if _image_classified else "UNCLASSIFIED",
+            str(_image_classified).lower(),
+        )
+        if not _image_classified:
+            return False
+
+        from gateway.image_task_router import (
+            build_brand_context,
+            improve_prompt,
+            infer_aspect_ratio,
+            infer_operation,
+            get_image_task_registry,
+        )
+        from gateway.session import build_telegram_topic_session_key
+
+        registry = get_image_task_registry()
+        message_id = getattr(event, "message_id", None)
+        dedupe_key = f"img:{session_key}:{message_id}" if message_id else None
+        operation = infer_operation(message_text, has_attachment=has_attachment)
+        aspect_ratio = infer_aspect_ratio(message_text)
+        brand_context = build_brand_context(message_text)
+        improved = improve_prompt(message_text, operation=operation, brand_context=brand_context)
+        # Never invent an attachment: only set source_image_path when the
+        # inbound event actually carried one.
+        source_image_path = media_urls[0] if (operation == "edit" and has_attachment) else None
+        if operation == "edit" and not has_attachment:
+            adapter = self._adapter_for_source(source)
+            send_fn = getattr(adapter, "send", None)
+            if callable(send_fn):
+                await send_fn(
+                    str(source.chat_id or ""),
+                    (
+                        "This looks like an image-edit request but no image "
+                        "was attached. Please attach/upload the image you "
+                        "want edited and resend."
+                    ),
+                    metadata={"thread_id": str(getattr(source, "thread_id", None) or "") or None},
+                )
+            return True
+
+        route = registry.create_or_get(
+            dedupe_key=dedupe_key,
+            session_key=build_telegram_topic_session_key(
+                source.chat_id, getattr(source, "thread_id", None)
+            ),
+            chat_id=str(source.chat_id or ""),
+            thread_id=str(getattr(source, "thread_id", None) or ""),
+            user_id=str(source.user_id or ""),
+            request_text=message_text,
+            improved_prompt=improved,
+            operation=operation,
+            aspect_ratio=aspect_ratio,
+            output_format=None,
+            source_image_path=source_image_path,
+            brand_context=brand_context,
+        )
+
+        claimed = registry.claim_execution(route.task_id)
+        if claimed is None:
+            # Duplicate delivery/dedupe hit an already-claimed task — do not
+            # dispatch a second provider call.
+            return True
+
+        await self._run_image_task(claimed, source=source)
+        return True
+
+    async def _run_image_task(self, route, *, source) -> None:
+        """Invoke the active image provider and deliver the result (or a
+        concise failure) back to the ORIGINATING Telegram chat/topic.
+
+        NEVER falls back to a coding agent (Codex/Claude) on provider
+        failure or unavailability — a failed/unavailable image provider
+        always ends in a persisted FAILED/BLOCKED_IMAGE_PROVIDER status
+        and a concise Telegram message, never a re-route.
+        """
+        from gateway.image_task_router import dispatch_image_task, get_image_task_registry
+
+        adapter = self._adapter_for_source(source)
+        registry = get_image_task_registry()
+        thread_meta = {"thread_id": str(getattr(source, "thread_id", None) or "") or None}
+
+        try:
+            result = await asyncio.to_thread(dispatch_image_task, route)
+        except Exception as exc:
+            logger.error("image_task_router: dispatch raised for %s", route.task_id, exc_info=True)
+            result = {"success": False, "error": str(exc)}
+
+        if not isinstance(result, dict) or not result.get("success"):
+            error_text = (result or {}).get("error") or "Image generation failed."
+            # Distinguish "no provider configured" (BLOCKED_IMAGE_PROVIDER)
+            # from a generic generation failure (FAILED) in the message
+            # only — both persist through the same terminal `failed`
+            # status (the IMAGE schema has no separate blocked state, same
+            # simplicity as the coding-risk lane's terminal statuses), but
+            # the operator-facing text makes the distinction legible.
+            is_provider_unavailable = "no image generation provider" in str(error_text).lower()
+            registry.mark_failed(route.task_id, error_message=str(error_text)[:500])
+            send_fn = getattr(adapter, "send", None)
+            if callable(send_fn):
+                label = "BLOCKED_IMAGE_PROVIDER" if is_provider_unavailable else "FAILED"
+                await send_fn(
+                    str(source.chat_id or ""),
+                    f"❌ Image task {label}.\nTask: `{route.task_id}`\nReason: {error_text}",
+                    metadata=thread_meta,
+                )
+            return
+
+        image_ref = result.get("image")
+        result_provider = result.get("provider")
+        if not image_ref:
+            registry.mark_failed(route.task_id, error_message="Provider returned no image.")
+            send_fn = getattr(adapter, "send", None)
+            if callable(send_fn):
+                await send_fn(
+                    str(source.chat_id or ""),
+                    f"❌ Image task failed.\nTask: `{route.task_id}`\nReason: provider returned no image.",
+                    metadata=thread_meta,
+                )
+            return
+
+        registry.mark_ready(
+            route.task_id, result_image_path=str(image_ref), provider=result_provider,
+        )
+        caption = f"✅ IMAGE READY\nTask: `{route.task_id}`"
+        try:
+            if os.path.isabs(str(image_ref)) and os.path.exists(str(image_ref)):
+                send_fn = getattr(adapter, "send_image_file", None)
+                if callable(send_fn):
+                    await send_fn(
+                        chat_id=str(source.chat_id or ""),
+                        image_path=str(image_ref),
+                        caption=caption,
+                        metadata=thread_meta,
+                    )
+                    return
+            send_fn = getattr(adapter, "send_image", None)
+            if callable(send_fn):
+                await send_fn(
+                    chat_id=str(source.chat_id or ""),
+                    image_url=str(image_ref),
+                    caption=caption,
+                    metadata=thread_meta,
+                )
+        except Exception:
+            logger.error(
+                "image_task_router: failed to deliver result for %s",
+                route.task_id, exc_info=True,
+            )
+
+    # ------------------------------------------------------------------
     # Telegram task risk router (gateway/task_router.py)
     #
     # Classifies each inbound Telegram task's risk and either (a) routes
@@ -20013,6 +20264,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not message_text or not message_text.strip():
             return False, None
 
+        # Defense-in-depth: IMAGE-classified text must NEVER reach the
+        # coding-risk classifier/agent assignment, even from an unexpected
+        # future call path. The primary guarantee is structural — this
+        # method is only ever called from one site in run.py, strictly
+        # AFTER _route_telegram_image_task has already run and returned
+        # False for this turn (see the call order and comment above that
+        # call site) — but this check makes the invariant self-enforcing
+        # at the function boundary too, independent of caller discipline.
+        try:
+            from gateway.image_task_router import is_image_task
+
+            media_urls = list(getattr(event, "media_urls", None) or [])
+            if is_image_task(
+                message_text,
+                has_attachment=bool(media_urls),
+                topic_name=getattr(source, "chat_topic", None),
+            ):
+                logger.error(
+                    "task_router: refusing to route IMAGE-classified text "
+                    "to the coding-risk classifier (session=%s) — this "
+                    "indicates _route_telegram_image_task was bypassed; "
+                    "no openai-codex/Claude agent will be assigned",
+                    session_key,
+                )
+                return False, None
+        except Exception:
+            # Never let the guard itself block legitimate coding tasks —
+            # if the image classifier can't be imported/evaluated, fall
+            # through to normal coding-risk routing as before.
+            logger.debug(
+                "task_router: IMAGE guard check failed (non-fatal)",
+                exc_info=True,
+            )
+
         from gateway.task_router import (
             approval_reason,
             classify_and_select,
@@ -20021,6 +20306,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
 
         risk, agent = classify_and_select(message_text)
+        # TEMPORARY debug trace (task 5b0511bd9a464958bcfa1332ed578b45 root
+        # cause investigation) — no secrets/tokens, no full prompt text.
+        logger.info(
+            "IMAGE_ROUTE_TRACE stage=coding_risk_router task_type=CODING "
+            "provider=%s model=%s generic_router_called=true "
+            "image_router_called=false",
+            agent.provider, agent.model,
+        )
         message_id = getattr(event, "message_id", None)
         dedupe_key = f"{session_key}:{message_id}" if message_id else None
 
@@ -21596,6 +21889,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             session_key,
             run_generation,
         )
+
+        # Telegram IMAGE task router: classify + dispatch BEFORE the
+        # coding-risk router gets a look, so image work is structurally
+        # incapable of routing to Codex or Claude. If handled, this turn
+        # returns without ever calling the coding-risk router or _run_agent.
+        _image_task_handled = await self._route_telegram_image_task(
+            source=source, session_key=session_key, message_text=message_text,
+            event=event,
+        )
+        if _image_task_handled:
+            return None
 
         # Telegram task risk router: classify + gate BEFORE the agent runs.
         # LOW/MEDIUM proceed immediately (routed to gpt-5.6-luna below).

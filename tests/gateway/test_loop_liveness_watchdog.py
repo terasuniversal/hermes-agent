@@ -403,3 +403,209 @@ def test_loop_scheduling_witness_is_served_by_the_loop_itself():
     assert "await asyncio.start_unix_server(" in body, (
         "the loop-scheduling witness socket is not armed by the loop task"
     )
+
+
+# --- Windows compatibility (asyncio.start_unix_server unavailable) --------
+
+
+class _AsyncioNoUnixServer:
+    """Proxy for the ``asyncio`` module with ``start_unix_server`` removed,
+    mirroring the stock Windows ProactorEventLoop/SelectorEventLoop where
+    that attribute genuinely does not exist.
+    """
+
+    def __getattr__(self, name):
+        if name == "start_unix_server":
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_windows_missing_start_unix_server_does_not_crash_or_raise():
+    """No asyncio.start_unix_server -> heartbeat task completes cleanly.
+
+    Regression guard for the AttributeError observed when the V2 gateway
+    was started directly from a Windows worktree: the platform-detection
+    guard must short-circuit before ever calling the missing API, so the
+    task never raises and never logs a traceback.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    with (
+        patch.object(sw, "asyncio", _AsyncioNoUnixServer()),
+        patch.object(sw, "write_loop_heartbeat", lambda **_kw: pathlib.Path("/dev/null")),
+    ):
+        async def scenario():
+            task = asyncio.create_task(
+                sw.loop_heartbeat_forever(
+                    interval_s=1.0, should_continue=lambda: False
+                )
+            )
+            await asyncio.wait_for(task, timeout=5.0)
+            return task
+
+        task = asyncio.run(scenario())
+        assert task.done()
+        assert task.exception() is None, (
+            "loop_heartbeat_forever raised when asyncio.start_unix_server "
+            "was unavailable — the Windows platform-detection guard failed"
+        )
+
+
+def test_windows_missing_start_unix_server_logs_one_concise_warning():
+    """Exactly one warning, no traceback, no busy-retry loop.
+
+    A full ``exc_info=True`` AttributeError traceback on every gateway
+    startup is not a fail-safe warning — this asserts the platform-gap
+    path logs a single line with no exception info attached.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    with (
+        patch.object(sw, "asyncio", _AsyncioNoUnixServer()),
+        patch.object(sw, "write_loop_heartbeat", lambda **_kw: pathlib.Path("/dev/null")),
+        patch.object(sw.logger, "warning") as warning_mock,
+    ):
+        async def scenario():
+            task = asyncio.create_task(
+                sw.loop_heartbeat_forever(
+                    interval_s=1.0, should_continue=lambda: False
+                )
+            )
+            await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(scenario())
+
+    assert warning_mock.call_count == 1, (
+        "expected exactly one warning for the missing-API platform gap, "
+        "got %d" % warning_mock.call_count
+    )
+    _args, kwargs = warning_mock.call_args
+    assert not kwargs.get("exc_info"), (
+        "the missing-start_unix_server warning must not attach a "
+        "traceback (exc_info) — it is an expected, permanent platform "
+        "gap, not an unexpected failure"
+    )
+
+
+def test_windows_missing_start_unix_server_no_busy_retry_loop():
+    """The heartbeat loop must keep its normal cadence, not retry the
+    socket bind on every tick — the platform-detection guard runs once,
+    before the interval loop starts.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    write_calls = []
+
+    def _fake_write(**_kw):
+        write_calls.append(time.monotonic())
+        return pathlib.Path("/dev/null")
+
+    with (
+        patch.object(sw, "asyncio", _AsyncioNoUnixServer()),
+        patch.object(sw, "write_loop_heartbeat", _fake_write),
+        patch.object(sw.logger, "warning") as warning_mock,
+    ):
+        async def scenario():
+            ticks = {"n": 0}
+
+            def should_continue():
+                ticks["n"] += 1
+                return ticks["n"] <= 3
+
+            task = asyncio.create_task(
+                sw.loop_heartbeat_forever(
+                    interval_s=0.05, should_continue=should_continue
+                )
+            )
+            await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(scenario())
+
+    # One warning for the whole run — not one per interval tick.
+    assert warning_mock.call_count == 1
+    # Heartbeat writes still happened on the normal cadence (guard did not
+    # replace the interval loop with a busy retry).
+    assert len(write_calls) >= 2
+
+
+def test_windows_missing_start_unix_server_shutdown_still_works():
+    """The task still honours should_continue()/cancellation for shutdown
+    even when the tick-socket witness is permanently absent.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    with (
+        patch.object(sw, "asyncio", _AsyncioNoUnixServer()),
+        patch.object(sw, "write_loop_heartbeat", lambda **_kw: pathlib.Path("/dev/null")),
+    ):
+        async def scenario():
+            task = asyncio.create_task(
+                sw.loop_heartbeat_forever(interval_s=60.0)
+            )
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return task
+
+        task = asyncio.run(scenario())
+        assert task.cancelled()
+
+
+def test_unix_path_still_uses_unix_socket_when_supported():
+    """Sanity: on a platform where asyncio.start_unix_server IS available,
+    the Unix path is still taken — the Windows-detection guard must not
+    short-circuit Unix/Linux behavior. Skips on a platform (like this
+    Windows test box) where the real interpreter genuinely lacks the API,
+    since there is nothing to exercise here without patching it back in —
+    that would defeat the point of the sanity check.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    if not hasattr(asyncio, "start_unix_server"):
+        pytest.skip(
+            "asyncio.start_unix_server unavailable on this interpreter "
+            "(expected on native Windows) — nothing to sanity-check here"
+        )
+    # Guard condition itself: the source evaluates False on a platform
+    # that has the API, so the Unix branch (existing bind/serve logic,
+    # unchanged by this fix) is reached.
+    assert "if not hasattr(asyncio, \"start_unix_server\"):" in inspect.getsource(
+        sw.loop_heartbeat_forever
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(asyncio, "start_unix_server"),
+    reason="asyncio.start_unix_server unavailable on this platform",
+)
+def test_unix_platform_actually_binds_the_tick_socket(tmp_path):
+    """Functional Unix check: with a real, unpatched asyncio module, the
+    guard's else-branch actually reaches ``asyncio.start_unix_server`` and
+    a real tick socket gets armed (``loop_tick_socket: True`` in the
+    heartbeat payload) — confirming the fix does not disable the witness
+    on platforms that support it.
+    """
+    import gateway.shutdown_watchdog as sw
+
+    written = {}
+
+    def _capture_write(**kwargs):
+        written.update(kwargs)
+        return tmp_path / "heartbeat.json"
+
+    with patch.object(sw, "write_loop_heartbeat", _capture_write):
+        async def scenario():
+            task = asyncio.create_task(
+                sw.loop_heartbeat_forever(
+                    interval_s=1.0, home=tmp_path, should_continue=lambda: False
+                )
+            )
+            await asyncio.wait_for(task, timeout=5.0)
+
+        asyncio.run(scenario())
+
+    assert written.get("extra", {}).get("loop_tick_socket") is True, (
+        "the loop-tick socket witness was not armed on a platform that "
+        "supports asyncio.start_unix_server"
+    )
