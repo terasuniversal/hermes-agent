@@ -12,6 +12,7 @@ param(
     [string]$SourceCheckout,
     [string]$ApprovedBranch,
     [string]$ApprovedCommit,
+    [string]$PythonExecutable,
     [string]$ServiceRoot = (Join-Path $env:LOCALAPPDATA 'hermes\gateway-service\repo'),
     [switch]$Apply
 )
@@ -67,7 +68,8 @@ function Test-ServiceCheckout {
     $branch = Invoke-Git $ServiceRoot @('branch', '--show-current')
     $commit = Invoke-Git $ServiceRoot @('rev-parse', 'HEAD')
     $dirty = Invoke-Git $ServiceRoot @('status', '--porcelain', '--untracked-files=all')
-    $python = Join-Path $ServiceRoot '.venv\Scripts\python.exe'
+    $python = [string]$approval.python
+    if ([string]::IsNullOrWhiteSpace($python)) { $python = Join-Path $ServiceRoot '.venv\Scripts\python.exe' }
     if (-not (Test-Path -LiteralPath $python)) { $python = Join-Path $ServiceRoot 'venv\Scripts\python.exe' }
     if (-not (Test-Path -LiteralPath $python)) { throw 'Service checkout has no Windows Python environment' }
     if ($branch -ne [string]$approval.branch) { throw "Branch mismatch: $branch" }
@@ -76,8 +78,8 @@ function Test-ServiceCheckout {
     [pscustomobject]@{ Checkout = (Resolve-Path $ServiceRoot).Path; Branch = $branch; Commit = $commit; Dirty = $false; Python = (Resolve-Path $python).Path }
 }
 
-function Write-Approval([string]$Path, [string]$Checkout, [string]$Branch, [string]$Commit) {
-    $payload = [ordered]@{ checkout = $Checkout; branch = $Branch; commit = $Commit.ToLowerInvariant(); approved_at = [DateTime]::UtcNow.ToString('o') }
+function Write-Approval([string]$Path, [string]$Checkout, [string]$Branch, [string]$Commit, [string]$Python) {
+    $payload = [ordered]@{ checkout = $Checkout; branch = $Branch; commit = $Commit.ToLowerInvariant(); python = $Python; approved_at = [DateTime]::UtcNow.ToString('o') }
     $tmp = "$Path.tmp"
     $payload | ConvertTo-Json | Set-Content -LiteralPath $tmp -Encoding UTF8
     Move-Item -LiteralPath $tmp -Destination $Path -Force
@@ -111,11 +113,13 @@ function Update-ServiceCheckout {
         $stageBranch = Invoke-Git $stagingRepo @('branch', '--show-current')
         $stageCommit = Invoke-Git $stagingRepo @('rev-parse', 'HEAD')
         $stageDirty = Invoke-Git $stagingRepo @('status', '--porcelain', '--untracked-files=all')
-        $stagePython = Join-Path $stagingRepo '.venv\Scripts\python.exe'
+        $stagePython = $PythonExecutable
+        if ([string]::IsNullOrWhiteSpace($stagePython)) { $stagePython = Join-Path $stagingRepo '.venv\Scripts\python.exe' }
         if (-not (Test-Path -LiteralPath $stagePython)) { $stagePython = Join-Path $stagingRepo 'venv\Scripts\python.exe' }
         if ($stageBranch -ne $ApprovedBranch -or $stageCommit.ToLowerInvariant() -ne $ApprovedCommit.ToLowerInvariant() -or $stageDirty) { throw 'staged service checkout failed branch/commit/clean validation' }
         if (-not (Test-Path -LiteralPath $stagePython)) { throw 'staged service checkout has no Windows Python environment' }
-        Write-Approval $stagingApproval $stagingRepo $ApprovedBranch $ApprovedCommit
+        if (-not (Test-Path -LiteralPath $stagePython)) { throw "approved Python executable is missing: $stagePython" }
+        Write-Approval $stagingApproval $stagingRepo $ApprovedBranch $ApprovedCommit $stagePython
         if (Test-Path -LiteralPath $ServiceRoot) {
             $backupRepo = "$ServiceRoot.backup-$([guid]::NewGuid().ToString('N'))"
             if (Test-Path -LiteralPath $approvalPath) { Copy-Item -LiteralPath $approvalPath -Destination $backupApproval }
@@ -145,7 +149,7 @@ switch ($Action) {
         $previous = Get-ChildItem -LiteralPath $historyDir -Filter '*.json' | Sort-Object Name -Descending | Select-Object -First 1
         if (-not $previous) { throw "No previous approved revision in $historyDir" }
         $old = Get-Content -LiteralPath $previous.FullName -Raw | ConvertFrom-Json
-        $SourceCheckout = $ServiceRoot; $ApprovedBranch = $old.branch; $ApprovedCommit = $old.commit
+        $SourceCheckout = $ServiceRoot; $ApprovedBranch = $old.branch; $ApprovedCommit = $old.commit; $PythonExecutable = $old.python
         Update-ServiceCheckout
     }
 }

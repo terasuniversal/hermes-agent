@@ -153,7 +153,9 @@ def _resolve_stable_gateway_runtime(project_root: Path | None = None) -> _Stable
             last_error = f"checkout commit is {commit}, approved commit is {approved_commit}"
         if last_error != "no candidate checkout found":
             raise RuntimeError(last_error)
+        approved_python = str(approval.get("python") or "").strip()
         python_candidates = (
+            Path(approved_python) if approved_python else Path(""),
             checkout / ".venv" / "Scripts" / "python.exe",
             checkout / "venv" / "Scripts" / "python.exe",
         )
