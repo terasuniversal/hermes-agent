@@ -19117,6 +19117,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if canonical == "goal":
             return await self._handle_goal_command(event)
 
+        if canonical == "outcome":
+            return await self._handle_outcome_command(event)
+
         if canonical == "loop":
             return await self._handle_loop_command(event)
 
@@ -22373,6 +22376,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         if _image_task_handled:
             return None
+
+        # V3 outcome orchestration is deliberately after the image router so
+        # image requests remain provider-only, and before the coding-risk
+        # router so an outcome owns its ordered child tasks.
+        from gateway.outcome_mode import is_outcome_request
+        _outcome_store = getattr(self, "_outcome_store", None)
+        if _outcome_store is None:
+            from gateway.outcome_mode import OutcomeStore
+            _outcome_store = self._outcome_store = OutcomeStore()
+        _waiting_outcome = await asyncio.to_thread(_outcome_store.get_active, session_key)
+        if (_waiting_outcome and _waiting_outcome.get("status") == "WAITING_FOR_USER"
+                and event.message_type == MessageType.TEXT):
+            _outcome_store.attach_answer(_waiting_outcome["outcome_id"], message_text)
+            self._schedule_outcome_run(_waiting_outcome["outcome_id"], source)
+            return None
+        if is_outcome_request(message_text):
+            return await self._handle_outcome_request(event, message_text, source, session_key)
 
         # Telegram task risk router: classify + gate BEFORE the agent runs.
         # LOW/MEDIUM proceed immediately (routed to gpt-5.6-luna below).
@@ -30137,6 +30157,86 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         }
 
     # ------------------------------------------------------------------
+
+    async def _handle_outcome_request(self, event, message_text: str, source, session_key: str):
+        from gateway.outcome_mode import OutcomeEngine, OutcomeStore, extract_project
+        store = getattr(self, "_outcome_store", None) or OutcomeStore()
+        self._outcome_store = store
+        project = extract_project(message_text)
+        outcome = await asyncio.to_thread(
+            store.create, session_key=session_key, chat_id=source.chat_id,
+            thread_id=getattr(source, "thread_id", None) or "", user_id=source.user_id,
+            request=message_text, project_name=project,
+            provider="openai-codex", model="gpt-5.6-luna",
+        )
+        if outcome["status"] == "WAITING_FOR_USER":
+            return outcome["clarification_question"]
+        self._schedule_outcome_run(outcome["outcome_id"], source)
+        return f"Outcome accepted: {message_text[:120]}\nStatus: RUNNING\nProgress: 0/3"
+
+    async def _handle_outcome_command(self, event):
+        from gateway.outcome_mode import OutcomeEngine, OutcomeStore
+        source = event.source
+        key = self._session_key_for_source(source)
+        store = getattr(self, "_outcome_store", None) or OutcomeStore()
+        self._outcome_store = store
+        args = event.get_command_args().strip()
+        outcome = await asyncio.to_thread(store.get_active, key)
+        if not args or args.lower() == "status":
+            if not outcome:
+                return "No active outcome."
+            done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
+            total = len(await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
+            return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}\nProgress: {done}/{total}"
+        if args.lower() == "cancel":
+            if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):
+                return "No active outcome."
+            return f"Cancelled outcome {outcome['outcome_id']}."
+        if args.lower() in ("resume", "approve"):
+            if not outcome:
+                return "No resumable outcome."
+            changed = await asyncio.to_thread(store.approve if args.lower() == "approve" else store.resume, outcome["outcome_id"])
+            if not changed:
+                return f"Outcome is not waiting for {args.lower()}."
+            self._schedule_outcome_run(outcome["outcome_id"], source)
+            return f"Outcome resumed: {outcome['outcome_id']}."
+        return await self._handle_outcome_request(event, args, source, key)
+
+    def _schedule_outcome_run(self, outcome_id: str, source) -> None:
+        running = getattr(self, "_outcome_tasks", None)
+        if running is None:
+            running = self._outcome_tasks = set()
+        if any(getattr(t, "_outcome_id", None) == outcome_id and not t.done() for t in running):
+            return
+        task = asyncio.create_task(self._run_outcome(outcome_id, source))
+        task._outcome_id = outcome_id
+        running.add(task)
+        task.add_done_callback(running.discard)
+
+    async def _run_outcome(self, outcome_id: str, source) -> None:
+        from gateway.outcome_mode import OutcomeEngine, OutcomeStore
+        store = getattr(self, "_outcome_store", None) or OutcomeStore()
+        self._outcome_store = store
+
+        def execute(child, outcome):
+            # OutcomeEngine runs in a worker thread.  Re-enter the existing
+            # agent path in that thread with a fresh event loop; this keeps the
+            # plan sequential while preserving the core tool/risk/runtime
+            # safeguards and avoids serializing a coroutine across a pause.
+            async def _child_turn():
+                key = outcome["session_key"]
+                result = await self._run_agent(
+                    child["objective"], "", [], source, key,
+                    session_key=key, task_runtime_task_id=child["task_id"],
+                )
+                return result.get("final_response", "completed") if isinstance(result, dict) else str(result)
+            return asyncio.run(_child_turn())
+
+        result = await asyncio.to_thread(OutcomeEngine(store, execute).run, outcome_id)
+        if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
+            adapter = self._adapter_for_source(source)
+            if adapter:
+                await adapter.send(str(source.chat_id), "Outcome completed: all planned tasks finished.", metadata=self._thread_metadata_for_source(source))
 
     async def _run_agent(
         self,
