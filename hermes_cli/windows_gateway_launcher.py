@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _datetime
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,6 +38,25 @@ def _timestamp() -> str:
     return _datetime.datetime.now(_datetime.timezone.utc).isoformat()
 
 
+def _approved_runtime_identity() -> dict[str, str]:
+    """Load the promoted service identity for detached-runtime diagnostics."""
+    home = os.environ.get("HERMES_HOME")
+    if not home:
+        return {}
+    manifest = Path(home) / "gateway-service" / "approved-runtime.json"
+    try:
+        with manifest.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        checkout = str(data.get("checkout", ""))
+        branch = str(data.get("branch", ""))
+        commit = str(data.get("commit", ""))
+        if checkout and branch and len(commit) == 40:
+            return {"source_root": checkout, "branch": branch, "commit": commit}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
 def main() -> int:
     log_dir = Path(
         os.environ.get("HERMES_GATEWAY_LOG_DIR")
@@ -45,15 +65,23 @@ def main() -> int:
     launcher_log = log_dir / "launcher.log"
     stdout_log = log_dir / "child.stdout.log"
     stderr_log = log_dir / "child.stderr.log"
+    identity = _approved_runtime_identity()
+    child_env = os.environ.copy()
+    if identity:
+        child_env.update({
+            "HERMES_GATEWAY_SOURCE_ROOT": identity["source_root"],
+            "HERMES_GATEWAY_SOURCE_BRANCH": identity["branch"],
+            "HERMES_GATEWAY_SOURCE_COMMIT": identity["commit"],
+        })
     target_args = sys.argv[1:]
     if target_args and target_args[0] == "--":
         target_args = target_args[1:]
     command = [sys.executable, *target_args]
     fields = {
         "timestamp": _timestamp(),
-        "source_root": os.environ.get("HERMES_GATEWAY_SOURCE_ROOT", ""),
-        "branch": os.environ.get("HERMES_GATEWAY_SOURCE_BRANCH", ""),
-        "commit": os.environ.get("HERMES_GATEWAY_SOURCE_COMMIT", ""),
+        "source_root": child_env.get("HERMES_GATEWAY_SOURCE_ROOT", ""),
+        "branch": child_env.get("HERMES_GATEWAY_SOURCE_BRANCH", ""),
+        "commit": child_env.get("HERMES_GATEWAY_SOURCE_COMMIT", ""),
         "python": sys.executable,
         "pid": str(os.getpid()),
         "parent_pid": str(os.getppid()),
@@ -70,7 +98,7 @@ def main() -> int:
                 stdin=subprocess.DEVNULL,
                 stdout=stdout,
                 stderr=stderr,
-                env=os.environ.copy(),
+                env=child_env,
             )
             _append(launcher_log, f"child_pid={child.pid}\n")
             exit_code = child.wait()
