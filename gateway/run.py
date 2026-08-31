@@ -30324,6 +30324,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 checks = existing.get("checks_status") or "not inspected"
                 checks_label = "No required checks" if checks == "NO_CHECKS_REQUIRED" else checks
                 merge = "WAITING_FOR_APPROVAL" if checks in {"NO_CHECKS_REQUIRED", "PASS", "OPTIONAL_PASS", "OPTIONAL_PENDING"} else "BLOCKED"
+                from gateway.project_memory import ProjectMemoryStore
+                project = await asyncio.to_thread(ProjectMemoryStore().find_by_root, existing["repository_root"])
+                if project:
+                    await asyncio.to_thread(ProjectMemoryStore().sync_devops, project["project_id"], existing)
                 return (f"Project: {existing['project_name']}\nBranch: {existing['working_branch']}\n"
                         f"GitHub: {existing['status']}\nPR: {existing.get('pr_number') or 'not opened'}\n"
                         f"Checks: {checks_label}\nMerge: {merge}")
@@ -30380,6 +30384,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if current.get("pr_number") and current["status"] == "PR_OPEN":
                 await asyncio.to_thread(engine.inspect_checks, outcome["outcome_id"])
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            from gateway.project_memory import ProjectMemoryStore
+            project_store = ProjectMemoryStore()
+            project = await asyncio.to_thread(project_store.find_by_root, current["repository_root"])
+            if project:
+                await asyncio.to_thread(project_store.sync_devops, project["project_id"], current)
             if current["status"] not in {"COMMITTING", "PUSHING", "PR_OPEN", "WAITING_FOR_CHECKS", "WAITING_FOR_APPROVAL"}:
                 raise RuntimeError(f"DevOps resume stopped at {current['status']}")
             return (f"DevOps outcome {outcome['outcome_id']} ready.\n"
