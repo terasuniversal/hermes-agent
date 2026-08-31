@@ -84,7 +84,8 @@ function Test-ServiceCheckout {
 function Write-Approval([string]$Path, [string]$Checkout, [string]$Branch, [string]$Commit, [string]$Python) {
     $payload = [ordered]@{ checkout = $Checkout; branch = $Branch; commit = $Commit.ToLowerInvariant(); python = $Python; approved_at = [DateTime]::UtcNow.ToString('o') }
     $tmp = "$Path.tmp"
-    $payload | ConvertTo-Json | Set-Content -LiteralPath $tmp -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($tmp, ($payload | ConvertTo-Json), $utf8NoBom)
     Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 

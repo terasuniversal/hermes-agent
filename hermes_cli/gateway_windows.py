@@ -128,7 +128,10 @@ def _resolve_stable_gateway_runtime(project_root: Path | None = None) -> _Stable
     try:
         import json
 
-        approval = json.loads(approval_path.read_text(encoding="utf-8"))
+        # Windows PowerShell 5.1's ``Set-Content -Encoding UTF8`` emits a
+        # BOM.  ``utf-8-sig`` accepts both that legacy output and normal
+        # BOM-free UTF-8 manifests while preserving fail-closed validation.
+        approval = json.loads(approval_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise RuntimeError(f"Gateway service approval manifest is unreadable: {exc}") from exc
     if not isinstance(approval, dict):

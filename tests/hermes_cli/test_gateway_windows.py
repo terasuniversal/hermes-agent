@@ -1,5 +1,6 @@
 """Tests for hermes_cli.gateway_windows."""
 
+import json
 import logging
 import subprocess
 from pathlib import Path
@@ -141,6 +142,48 @@ def test_service_runtime_requires_approved_exact_commit(monkeypatch, tmp_path):
     assert runtime.python == python
     assert runtime.branch == "release/v2.2"
     assert runtime.commit == commit
+
+
+@pytest.mark.parametrize("bom", [False, True], ids=["utf8", "utf8-bom"])
+def test_service_runtime_accepts_bom_and_bom_free_manifest(monkeypatch, tmp_path, bom):
+    home = tmp_path / "home"
+    service = home / "gateway-service" / "repo"
+    service.mkdir(parents=True)
+    (service / ".git").mkdir()
+    python = service / "venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    payload = {"branch": "release/v2.2", "commit": commit}
+    raw = json.dumps(payload).encode("utf-8")
+    if bom:
+        raw = b"\xef\xbb\xbf" + raw
+    (home / "gateway-service" / "approved-runtime.json").write_bytes(raw)
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: home)
+
+    def fake_git(checkout, *args):
+        if args[:2] == ("branch", "--show-current"):
+            return "release/v2.2"
+        if args[:2] == ("status", "--porcelain"):
+            return ""
+        return commit
+
+    monkeypatch.setattr(gateway_windows, "_git_text", fake_git)
+    runtime = gateway_windows._resolve_stable_gateway_runtime()
+    assert runtime.checkout == service.resolve()
+    assert runtime.python == python
+
+
+def test_service_runtime_rejects_malformed_manifest(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    service = home / "gateway-service" / "repo"
+    service.mkdir(parents=True)
+    (home / "gateway-service" / "approved-runtime.json").write_text(
+        "{not-json", encoding="utf-8"
+    )
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: home)
+    with pytest.raises(RuntimeError, match="manifest is unreadable"):
+        gateway_windows._resolve_stable_gateway_runtime()
 
 
 @pytest.mark.windows_only
@@ -426,8 +469,6 @@ def test_gateway_vbs_script_is_console_less(monkeypatch):
 # the gateway's marker-watcher thread to drain + exit cleanly, then escalates
 # to taskkill if drain times out.
 # ---------------------------------------------------------------------------
-
-
 
 
 
