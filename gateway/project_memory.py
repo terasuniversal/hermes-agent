@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import re
 import time
 import uuid
 from pathlib import Path
@@ -69,6 +71,13 @@ def _json(value: Any) -> str:
     return json.dumps(list(value or [])[:MAX_ITEMS], ensure_ascii=False)
 
 
+def _safe_text(value: Any, limit: int = MAX_TEXT) -> str:
+    text = str(value or "")
+    if re.search(r"(?:api[_-]?key|access[_-]?token|password|secret|authorization)\s*[:=]", text, re.I):
+        return "[sensitive content omitted]"
+    return text[:limit]
+
+
 def _dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
     return dict(row) if row else None
 
@@ -85,8 +94,8 @@ class ProjectMemoryStore:
                           repository_root, remote_repository, default_branch, "PLANNING", 1,
                           now, now, None, None, 0))
             conn.execute("INSERT INTO hermes_project_memory VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (project_id, objective[:MAX_TEXT], "Planning", None, None, "[]", "[]", "[]", "[]",
-                          None, None, "[]", "[]", objective[:MAX_TEXT], now))
+                         (project_id, _safe_text(objective), "Planning", None, None, "[]", "[]", "[]", "[]",
+                          None, None, "[]", "[]", _safe_text(objective), now))
         return self.get(project_id)  # type: ignore[return-value]
 
     def get(self, project_id: str) -> Optional[dict[str, Any]]:
@@ -131,30 +140,51 @@ class ProjectMemoryStore:
         return self.get(row[0]) if row else None
 
     def update_state(self, project_id: str, **fields: Any) -> None:
-        project_fields = {"current_status", "current_branch", "current_pr", "last_verified_at", "source_commit", "stale"}
-        memory_fields = {"objective", "current_phase", "current_task", "architecture_summary", "working_summary"}
+        project_fields = {"current_status", "last_verified_at", "source_commit", "stale"}
+        memory_fields = {"objective", "current_phase", "current_task", "architecture_summary", "current_branch", "current_pr", "working_summary"}
         now = _now()
         with _db() as conn:
             p = {k: v for k, v in fields.items() if k in project_fields}
             if p:
                 p["updated_at"] = now
                 conn.execute("UPDATE hermes_projects SET " + ",".join(f"{k}=?" for k in p) + " WHERE project_id=?", (*p.values(), project_id))
-            m = {k: (None if v is None else str(v)[:MAX_TEXT]) for k, v in fields.items() if k in memory_fields}
+            m = {k: (None if v is None else _safe_text(v)) for k, v in fields.items() if k in memory_fields}
             if m:
                 m["updated_at"] = now
                 conn.execute("UPDATE hermes_project_memory SET " + ",".join(f"{k}=?" for k in m) + " WHERE project_id=?", (*m.values(), project_id))
 
     def add_decision(self, project_id: str, title: str, summary: str, scope="") -> str:
+        title, summary, scope = _safe_text(title, 200), _safe_text(summary), _safe_text(scope, 200)
         decision_id = f"decision_{uuid.uuid4().hex}"
         with _db() as conn:
             conn.execute("INSERT INTO hermes_project_decisions VALUES (?,?,?,?,?,?,?,?)", (decision_id, project_id, title[:200], summary[:MAX_TEXT], _now(), scope[:200], "accepted", _now()))
         return decision_id
 
     def add_milestone(self, project_id: str, title: str, summary: str) -> str:
+        title, summary = _safe_text(title, 200), _safe_text(summary)
         milestone_id = f"milestone_{uuid.uuid4().hex}"
         with _db() as conn:
+            existing = conn.execute("SELECT milestone_id FROM hermes_project_milestones WHERE project_id=? AND title=? LIMIT 1", (project_id, title)).fetchone()
+            if existing:
+                return existing[0]
             conn.execute("INSERT INTO hermes_project_milestones VALUES (?,?,?,?,?,?,?)", (milestone_id, project_id, title[:200], summary[:MAX_TEXT], "completed", _now(), _now()))
         return milestone_id
+
+    def refresh_staleness(self, project_id: str) -> bool:
+        """Compare a repository-backed memory record with its recorded HEAD."""
+        project = self.get(project_id)
+        if not project:
+            raise KeyError(project_id)
+        root = Path(project["repository_root"] or project["workspace_root"])
+        stale = not root.is_dir()
+        if not stale and project.get("source_commit"):
+            try:
+                head = subprocess.run(("git", "rev-parse", "HEAD"), cwd=root, capture_output=True, text=True, timeout=5, check=True).stdout.strip()
+                stale = head != project["source_commit"]
+            except (OSError, subprocess.SubprocessError):
+                stale = True
+        self.update_state(project_id, stale=int(stale), last_verified_at=_now())
+        return stale
 
     def context(self, project_id: str, query="", *, max_chars=6000) -> dict[str, Any]:
         project = self.get(project_id)
@@ -163,15 +193,31 @@ class ProjectMemoryStore:
         with _db() as conn:
             decisions = [dict(r) for r in conn.execute("SELECT title,summary,scope FROM hermes_project_decisions WHERE project_id=? ORDER BY decision_date DESC LIMIT ?", (project_id, MAX_ITEMS))]
             milestones = [dict(r) for r in conn.execute("SELECT title,summary,status FROM hermes_project_milestones WHERE project_id=? ORDER BY completed_at DESC LIMIT ?", (project_id, MAX_ITEMS))]
-        result = {"project": {k: project.get(k) for k in ("project_id", "project_name", "project_type", "workspace_root", "repository_root", "remote_repository", "default_branch", "current_status", "current_branch", "current_pr", "stale")}, "memory": project.get("memory", {}), "decisions": decisions, "milestones": milestones, "metrics": {"context_chars": 0, "full_repo_scan_avoided": True, "targeted_files_inspected": 0}}
+        memory = project.get("memory", {})
+        profile = {k: project.get(k) for k in ("project_id", "project_name", "project_type", "workspace_root", "repository_root", "remote_repository", "default_branch")}
+        current = {k: memory.get(k) for k in ("current_phase", "current_task", "working_summary")}
+        decisions_available, milestones_available = len(decisions), len(milestones)
+        result = {"project": profile, "current_state": {**{k: project.get(k) for k in ("current_status", "current_branch", "current_pr", "stale")}, **current}, "memory": {"objective": memory.get("objective")}, "decisions": decisions, "milestones": milestones, "metrics": {"context_chars": 0, "full_repo_scan_avoided": True, "targeted_files_inspected": 0}}
+        # Drop low-priority history first, while preserving profile/current state.
+        while len(json.dumps(result, ensure_ascii=False)) > max_chars and result["milestones"]:
+            result["milestones"].pop()
+        while len(json.dumps(result, ensure_ascii=False)) > max_chars and result["decisions"]:
+            result["decisions"].pop()
+        if len(json.dumps(result, ensure_ascii=False)) > max_chars:
+            result["memory"]["objective"] = str(result["memory"]["objective"] or "")[:200]
+            result["current_state"]["working_summary"] = str(result["current_state"].get("working_summary") or "")[:200]
         encoded = json.dumps(result, ensure_ascii=False)
-        if len(encoded) > max_chars:
-            result["memory"] = {k: v for k, v in result["memory"].items() if k in {"objective", "current_phase", "current_task", "working_summary"}}
-            result["decisions"] = decisions[:3]
-            result["milestones"] = milestones[:3]
-            encoded = json.dumps(result, ensure_ascii=False)[:max_chars]
         result["metrics"]["context_chars"] = len(encoded)
+        result["metrics"]["decisions_selected"] = len(result["decisions"])
+        result["metrics"]["decisions_available"] = decisions_available
+        result["metrics"]["milestones_selected"] = len(result["milestones"])
+        result["metrics"]["milestones_available"] = milestones_available
         return result
+
+    def sync_devops(self, project_id: str, devops: dict[str, Any]) -> None:
+        """Copy only compact V4 workflow state; never raw command output."""
+        pr = devops.get("pr_url") or (f"#{devops['pr_number']}" if devops.get("pr_number") else None)
+        self.update_state(project_id, current_status=devops.get("status"), current_branch=devops.get("working_branch"), current_pr=pr, current_phase="GitHub workflow", working_summary=f"{devops.get('status', 'unknown')}" )
 
     def search(self, project_id: str, query: str) -> list[dict[str, Any]]:
         needle = f"%{query}%"

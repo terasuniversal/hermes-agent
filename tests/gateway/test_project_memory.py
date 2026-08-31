@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -56,3 +57,31 @@ def test_context_is_bounded_and_avoids_full_repo_scan(store, tmp_path):
 def test_no_ambient_cwd_fallback(store):
     with pytest.raises(ValueError):
         store.create("No root", "")
+
+
+def test_repository_sha_mismatch_marks_memory_stale(store, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(("git", "init", "-b", "main"), cwd=repo, check=True, capture_output=True)
+    (repo / "README.md").write_text("x", encoding="utf-8")
+    subprocess.run(("git", "add", "README.md"), cwd=repo, check=True, capture_output=True)
+    subprocess.run(("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"), cwd=repo, check=True, capture_output=True)
+    sha = subprocess.run(("git", "rev-parse", "HEAD"), cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    project = store.create("Repo", str(repo), repository_root=str(repo))
+    # source_commit is an explicit verification field, not inferred from cwd.
+    store.update_state(project["project_id"], source_commit=sha)
+    (repo / "README.md").write_text("changed", encoding="utf-8")
+    subprocess.run(("git", "add", "README.md"), cwd=repo, check=True, capture_output=True)
+    subprocess.run(("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "change"), cwd=repo, check=True, capture_output=True)
+    assert store.refresh_staleness(project["project_id"]) is True
+
+
+def test_milestone_is_idempotent_and_devops_sync_is_compact(store, tmp_path):
+    project = store.create("Repo", str(tmp_path / "repo"))
+    first = store.add_milestone(project["project_id"], "PR opened", "Disposable PR created")
+    assert store.add_milestone(project["project_id"], "PR opened", "same checkpoint") == first
+    store.sync_devops(project["project_id"], {"status": "PR_OPEN", "working_branch": "feat/demo", "pr_number": 7, "pr_url": "https://example.invalid/7", "validation_results": "secret"})
+    current = store.get(project["project_id"])
+    assert current["memory"]["current_branch"] == "feat/demo"
+    assert current["memory"]["current_pr"] == "https://example.invalid/7"
+    assert "secret" not in json.dumps(current)
