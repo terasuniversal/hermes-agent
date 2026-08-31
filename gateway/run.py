@@ -30279,6 +30279,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await asyncio.to_thread(engine.bind_and_preflight, outcome["outcome_id"])
             await asyncio.to_thread(engine.create_or_resume_branch, outcome["outcome_id"])
             current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            # A prior run may have committed and pushed successfully, then
+            # failed only while creating the PR.  Resume that durable
+            # checkpoint directly; never recommit or repush it.
+            pushed_before_pr_failure = (
+                current["status"] == "BLOCKED"
+                and bool(current.get("commit_sha"))
+                and str(current.get("error_message") or "").startswith("gh pr create ")
+            )
+            if pushed_before_pr_failure:
+                await asyncio.to_thread(store.update, outcome["outcome_id"], "PUSHING", error_message=None)
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
             if current["status"] == "IMPLEMENTING":
                 await asyncio.to_thread(engine.implement, outcome["outcome_id"])
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
@@ -30294,7 +30305,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "test: add V4 DevOps sandbox file",
                 )
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
-            if current["status"] == "PUSHING":
+            if current["status"] == "PUSHING" and not pushed_before_pr_failure:
                 await asyncio.to_thread(engine.push, outcome["outcome_id"])
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
             if current["status"] == "PUSHING" and not current.get("pr_number"):
