@@ -30278,12 +30278,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             engine = DevOpsEngine(store)
             await asyncio.to_thread(engine.bind_and_preflight, outcome["outcome_id"])
             await asyncio.to_thread(engine.create_or_resume_branch, outcome["outcome_id"])
-            await asyncio.to_thread(engine.implement, outcome["outcome_id"])
-            await asyncio.to_thread(engine.validate_artifact_change, outcome["outcome_id"])
+            current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] == "IMPLEMENTING":
+                await asyncio.to_thread(engine.implement, outcome["outcome_id"])
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] == "VALIDATING":
+                await asyncio.to_thread(engine.validate_artifact_change, outcome["outcome_id"])
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] not in {"COMMITTING", "PUSHING", "PR_OPEN", "WAITING_FOR_CHECKS", "WAITING_FOR_APPROVAL"}:
+                raise RuntimeError(f"DevOps resume stopped at {current['status']}")
             return (f"DevOps outcome {outcome['outcome_id']} ready.\n"
                     f"Project: {Path(binding['repo']).name}\n"
                     f"Branch: {binding['branch']}\n"
-                    "Implementation: PASS\nValidation: PASS\nNext: commit, push, and open PR are explicit workflow steps.")
+                    f"Implementation: {'PASS' if current['status'] != 'IMPLEMENTING' else 'PENDING'}\n"
+                    f"Validation: {'PASS' if current['status'] != 'VALIDATING' else 'PENDING'}\n"
+                    "Next: commit, push, and open PR are explicit workflow steps.")
         except (ValueError, RuntimeError) as exc:
             return f"DevOps blocked: {str(exc)[:300]}"
 
