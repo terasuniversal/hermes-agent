@@ -59,6 +59,9 @@ function Read-Approval {
     if ([string]::IsNullOrWhiteSpace($approval.branch) -or $approval.commit -notmatch '^[0-9a-fA-F]{40}$') {
         throw 'Approval manifest must contain a branch and 40-character commit'
     }
+    if ($approval.checkout -and ((Resolve-Path -LiteralPath $approval.checkout).Path -ne (Resolve-Path -LiteralPath $ServiceRoot).Path)) {
+        throw 'Approval manifest checkout path does not match service checkout'
+    }
     return $approval
 }
 
@@ -130,7 +133,7 @@ function Update-ServiceCheckout {
             Move-Item -LiteralPath $ServiceRoot -Destination $backupRepo
         }
         Move-Item -LiteralPath $stagingRepo -Destination $ServiceRoot
-        Move-Item -LiteralPath $stagingApproval -Destination $approvalPath -Force
+        Write-Approval $approvalPath $ServiceRoot $ApprovedBranch $ApprovedCommit $PythonExecutable
         if ($backupRepo) { Remove-Item -LiteralPath $backupRepo -Recurse -Force }
         Test-ServiceCheckout | Format-List
     } catch {

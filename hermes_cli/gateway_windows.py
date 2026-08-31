@@ -137,6 +137,9 @@ def _resolve_stable_gateway_runtime(project_root: Path | None = None) -> _Stable
     approved_commit = str(approval.get("commit") or "").strip().lower()
     if not approved_branch or not re.fullmatch(r"[0-9a-f]{40}", approved_commit):
         raise RuntimeError("Gateway service approval must contain branch and 40-character commit")
+    approved_checkout = str(approval.get("checkout") or "").strip()
+    if approved_checkout and Path(approved_checkout).resolve() != checkout:
+        raise RuntimeError("Gateway service approval checkout path does not match service checkout")
     if not checkout.is_dir() or not (checkout / ".git").exists():
         raise RuntimeError(f"Gateway service checkout is missing: {checkout}")
 
