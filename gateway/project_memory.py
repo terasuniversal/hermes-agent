@@ -52,12 +52,15 @@ def _db() -> sqlite3.Connection:
     );
     CREATE TABLE IF NOT EXISTS hermes_project_milestones (
       milestone_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'completed', completed_at REAL, created_at REAL NOT NULL
+      status TEXT NOT NULL DEFAULT 'completed', completed_at REAL, created_at REAL NOT NULL, source_outcome_id TEXT
     );
     CREATE TABLE IF NOT EXISTS hermes_project_bindings (
       session_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at REAL NOT NULL
     );
     """)
+    milestone_columns = {row[1] for row in conn.execute("PRAGMA table_info(hermes_project_milestones)")}
+    if "source_outcome_id" not in milestone_columns:
+        conn.execute("ALTER TABLE hermes_project_milestones ADD COLUMN source_outcome_id TEXT")
     return conn
 
 
@@ -141,14 +144,14 @@ class ProjectMemoryStore:
 
     def update_state(self, project_id: str, **fields: Any) -> None:
         project_fields = {"current_status", "last_verified_at", "source_commit", "stale"}
-        memory_fields = {"objective", "current_phase", "current_task", "architecture_summary", "current_branch", "current_pr", "working_summary"}
+        memory_fields = {"objective", "current_phase", "current_task", "architecture_summary", "current_branch", "current_pr", "working_summary", "next_actions"}
         now = _now()
         with _db() as conn:
             p = {k: v for k, v in fields.items() if k in project_fields}
             if p:
                 p["updated_at"] = now
                 conn.execute("UPDATE hermes_projects SET " + ",".join(f"{k}=?" for k in p) + " WHERE project_id=?", (*p.values(), project_id))
-            m = {k: (None if v is None else _safe_text(v)) for k, v in fields.items() if k in memory_fields}
+            m = {k: (None if v is None else (_json(v) if k == "next_actions" else _safe_text(v))) for k, v in fields.items() if k in memory_fields}
             if m:
                 m["updated_at"] = now
                 conn.execute("UPDATE hermes_project_memory SET " + ",".join(f"{k}=?" for k in m) + " WHERE project_id=?", (*m.values(), project_id))
@@ -160,15 +163,29 @@ class ProjectMemoryStore:
             conn.execute("INSERT INTO hermes_project_decisions VALUES (?,?,?,?,?,?,?,?)", (decision_id, project_id, title[:200], summary[:MAX_TEXT], _now(), scope[:200], "accepted", _now()))
         return decision_id
 
-    def add_milestone(self, project_id: str, title: str, summary: str) -> str:
+    def add_milestone(self, project_id: str, title: str, summary: str, source_outcome_id: Optional[str] = None) -> str:
         title, summary = _safe_text(title, 200), _safe_text(summary)
         milestone_id = f"milestone_{uuid.uuid4().hex}"
         with _db() as conn:
-            existing = conn.execute("SELECT milestone_id FROM hermes_project_milestones WHERE project_id=? AND title=? LIMIT 1", (project_id, title)).fetchone()
+            existing = conn.execute("SELECT milestone_id FROM hermes_project_milestones WHERE project_id=? AND (title=? OR (? IS NOT NULL AND source_outcome_id=?)) LIMIT 1", (project_id, title, source_outcome_id, source_outcome_id)).fetchone()
             if existing:
                 return existing[0]
-            conn.execute("INSERT INTO hermes_project_milestones VALUES (?,?,?,?,?,?,?)", (milestone_id, project_id, title[:200], summary[:MAX_TEXT], "completed", _now(), _now()))
+            conn.execute("INSERT INTO hermes_project_milestones VALUES (?,?,?,?,?,?,?,?)", (milestone_id, project_id, title[:200], summary[:MAX_TEXT], "completed", _now(), _now(), source_outcome_id))
         return milestone_id
+
+    def record_outcome_completion(self, project_id: str, outcome_id: str, artifacts: list[str]) -> None:
+        names = [Path(item).name for item in artifacts]
+        current = "Created " + ", ".join(names)
+        verified = "\n".join(f"- {name}" for name in names)
+        self.update_state(project_id, current_status="Completed latest outcome", current_phase="Completed", current_task=current, next_actions=["Ready for next task."], working_summary=current)
+        self.add_milestone(project_id, "Outcome completed", f"Outcome completed with verified artifacts:\n{verified}", source_outcome_id=outcome_id)
+
+    def reconcile_completed_outcome(self, project_id: str, outcome_id: str, artifacts: list[str]) -> bool:
+        """Backfill only a proven, completed outcome bound to this project."""
+        if not project_id or not outcome_id or not artifacts:
+            return False
+        self.record_outcome_completion(project_id, outcome_id, artifacts)
+        return True
 
     def refresh_staleness(self, project_id: str) -> bool:
         """Compare a repository-backed memory record with its recorded HEAD."""

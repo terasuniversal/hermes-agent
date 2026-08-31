@@ -121,3 +121,14 @@ def test_milestone_is_idempotent_and_devops_sync_is_compact(store, tmp_path):
     assert current["memory"]["current_branch"] == "feat/demo"
     assert current["memory"]["current_pr"] == "https://example.invalid/7"
     assert "secret" not in json.dumps(current)
+
+
+def test_completed_outcome_populates_compact_current_next_and_dedupes(store, tmp_path):
+    project = store.create("Alpha", str(tmp_path / "alpha"))
+    store.record_outcome_completion(project["project_id"], "out_1", [str(tmp_path / "alpha" / "README.md"), str(tmp_path / "alpha" / "alpha.txt")])
+    store.record_outcome_completion(project["project_id"], "out_1", [str(tmp_path / "alpha" / "README.md"), str(tmp_path / "alpha" / "alpha.txt")])
+    current = store.get(project["project_id"])
+    assert current["current_status"] == "Completed latest outcome"
+    assert current["memory"]["current_task"] == "Created README.md, alpha.txt"
+    assert json.loads(current["memory"]["next_actions"]) == ["Ready for next task."]
+    assert len(__import__("sqlite3").connect(tmp_path / "state.db").execute("select * from hermes_project_milestones").fetchall()) == 1

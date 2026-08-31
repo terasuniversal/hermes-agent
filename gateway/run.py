@@ -30478,21 +30478,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except asyncio.CancelledError:
             store.fail(outcome_id, "Outcome execution interrupted")
             raise
+        from gateway.project_memory import ProjectMemoryStore
+        completed = store.get(outcome_id) or {}
+        project_store = ProjectMemoryStore()
+        project = project_store.get(completed["project_id"]) if completed.get("project_id") else None
+        if project and result.get("status") == "COMPLETED":
+            artifacts = json.loads(completed.get("verified_artifacts") or "[]")
+            await asyncio.to_thread(project_store.record_outcome_completion, project["project_id"], outcome_id, artifacts)
+        elif project and result.get("status") in {"FAILED", "CANCELLED", "WAITING_FOR_USER", "WAITING_FOR_APPROVAL"}:
+            label = {"FAILED": "Outcome failed", "CANCELLED": "Outcome cancelled", "WAITING_FOR_USER": "Waiting for user", "WAITING_FOR_APPROVAL": "Waiting for approval"}[result["status"]]
+            await asyncio.to_thread(project_store.update_state, project["project_id"], current_status=label, current_phase=result["status"], current_task=completed.get("error_message") or completed.get("clarification_question") or completed.get("approval_reason"))
         if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
-            from gateway.project_memory import ProjectMemoryStore
-            completed = store.get(outcome_id) or {}
-            if completed.get("project_root"):
-                project_store = ProjectMemoryStore()
-                project = await asyncio.to_thread(project_store.find_by_root, completed["project_root"])
-                if project:
-                    await asyncio.to_thread(
-                        project_store.update_state,
-                        project["project_id"],
-                        current_status="COMPLETED",
-                        current_phase="Completed",
-                        current_task=None,
-                        working_summary=(completed.get("completion_summary") or "Outcome completed")[:1000],
-                    )
             adapter = self._adapter_for_source(source)
             if adapter:
                 summary = result.get("completion_summary") or "all planned tasks finished."
