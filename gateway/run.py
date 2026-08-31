@@ -30272,7 +30272,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         crm = CRMReadOnly()
         args = event.get_command_args().strip()
         lowered = args.casefold()
-        if lowered.startswith(("create ", "update ", "delete ", "migrate ", "write ", "deploy ", "merge ")):
+        if lowered.startswith(("create ", "update ", "delete ", "migrate ", "write ", "deploy ", "merge ", "fix ", "apply ", "schema ", "role ", "commit ")):
             return crm.mutation_message()
         if lowered.startswith("register "):
             payload = args[9:].strip()

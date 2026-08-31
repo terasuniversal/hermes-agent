@@ -31,6 +31,7 @@ def test_status_and_targeted_module_audit_are_read_only(home):
     before = sorted(p.name for p in root.iterdir())
     report = CRMReadOnly().audit(project["project_id"], "Sales")
     assert report["overall"] == "HEALTHY"
+    assert report["modules"][0]["status"] == "VERIFIED"
     assert report["metrics"]["full_repo_scan_avoided"] is True
     assert report["metrics"]["targeted_files"] >= 1
     assert sorted(p.name for p in root.iterdir()) == before
@@ -44,6 +45,11 @@ def test_missing_root_fails_closed_without_fallback(home):
 
 def test_mutation_requests_are_rejected():
     assert "read-only" in CRMReadOnly().mutation_message()
+
+
+@pytest.mark.parametrize("verb", ["migrate database", "fix sales", "update staff role", "deploy", "commit changes"])
+def test_mutation_verbs_have_single_read_only_response(verb):
+    assert CRMReadOnly().mutation_message() == "V6.0 CRM mode is read-only. Create an Outcome/DevOps task for implementation."
 
 
 def test_project_local_crm_binding_survives_restart(home):

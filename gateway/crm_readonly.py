@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -103,8 +104,15 @@ class CRMReadOnly:
         for item in selected:
             hints = json.loads(item["key_files"] or "[]")
             inspected = [str(path.relative_to(root)) for hint in hints for path in root.rglob(f"*{hint}*") if path.is_file()][:8]
-            results.append({"module": item["module_name"], "status": "STALE" if stale else item["status"], "risk": item["risk_level"], "files_inspected": inspected, "scan_avoided": True, "source_commit": head})
-        return {"project_id": project_id, "project_name": project["project_name"], "overall": "GAPS" if stale else "HEALTHY", "stale": stale, "source_commit": head, "modules": results, "metrics": {"full_repo_scan_avoided": True, "targeted_files": sum(len(r["files_inspected"]) for r in results)}}
+            status = "STALE" if stale else ("VERIFIED" if inspected else "NEEDS_VERIFICATION")
+            result = {"module": item["module_name"], "status": status, "risk": item["risk_level"], "known_gaps": json.loads(item["known_gaps"] or "[]"), "files_inspected": inspected, "scan_avoided": True, "source_commit": head}
+            results.append(result)
+            with _db() as conn:
+                conn.execute("UPDATE hermes_crm_modules SET status=?,last_verified_commit=?,updated_at=? WHERE project_id=? AND module_name=?", (status, head, time.time(), project_id, item["module_name"]))
+        overall = "GAPS" if stale else ("HEALTHY" if results and all(r["status"] == "VERIFIED" for r in results) else "NEEDS_VERIFICATION")
+        with _db() as conn:
+            conn.execute("INSERT INTO hermes_crm_audits VALUES (?,?,?,?,?,?,?,?,?)", (f"audit_{uuid.uuid4().hex}", project_id, module_name, overall, json.dumps(results, ensure_ascii=False), json.dumps([f for r in results for f in r["files_inspected"]]), head, 1, time.time()))
+        return {"project_id": project_id, "project_name": project["project_name"], "overall": overall, "stale": stale, "source_commit": head, "modules": results, "metrics": {"full_repo_scan_avoided": True, "targeted_files": sum(len(r["files_inspected"]) for r in results)}}
 
     def mutation_message(self) -> str:
         return "V6.0 CRM mode is read-only. Create an Outcome/DevOps task for implementation."
