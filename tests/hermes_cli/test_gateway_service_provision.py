@@ -33,4 +33,4 @@ def test_failed_provision_after_clone_leaves_no_approved_runtime(tmp_path):
     assert result.returncode != 0
     assert not service.exists()
     assert not (service.parent / "approved-runtime.json").exists()
-    assert not list(service.parent.glob(".repo-provisioning-*"))
+    assert not list(service.parent.parent.glob(".gwstage-*"))

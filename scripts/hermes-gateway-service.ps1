@@ -100,7 +100,10 @@ function Update-ServiceCheckout {
         if ($existingDirty) { throw "Service checkout is dirty: $existingDirty" }
         if ($Action -eq 'provision') { throw "Service checkout already exists; refusing to replace it" }
     }
-    $stagingRoot = Join-Path $serviceDir ('.repo-provisioning-' + [guid]::NewGuid().ToString('N'))
+    # Keep the temporary checkout shorter than the final service path. This
+    # matters on Windows even when the source checkout itself can materialize
+    # long tracked paths; adding a long GUID directory can cross MAX_PATH.
+    $stagingRoot = Join-Path (Split-Path -Parent $serviceDir) ('.gwstage-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $stagingRepo = Join-Path $stagingRoot 'repo'
     $stagingApproval = Join-Path $stagingRoot 'approved-runtime.json'
     $backupRepo = $null
@@ -108,6 +111,7 @@ function Update-ServiceCheckout {
     try {
         New-Item -ItemType Directory -Force -Path $stagingRoot | Out-Null
         Invoke-Git '' @('clone', '--no-checkout', $SourceCheckout, $stagingRepo) | Out-Null
+        Invoke-Git $stagingRepo @('config', 'core.longpaths', 'true') | Out-Null
         Invoke-Git $stagingRepo @('checkout', '--force', $ApprovedBranch) | Out-Null
         Invoke-Git $stagingRepo @('reset', '--hard', $ApprovedCommit) | Out-Null
         $stageBranch = Invoke-Git $stagingRepo @('branch', '--show-current')
