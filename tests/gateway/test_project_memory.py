@@ -1,5 +1,6 @@
 import json
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +58,41 @@ def test_context_is_bounded_and_avoids_full_repo_scan(store, tmp_path):
 def test_no_ambient_cwd_fallback(store):
     with pytest.raises(ValueError):
         store.create("No root", "")
+
+
+def test_selected_project_binds_generic_outcome_and_persists_context(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.project_memory.get_hermes_home", lambda: tmp_path / "home")
+    monkeypatch.setattr("gateway.outcome_mode.get_hermes_home", lambda: tmp_path / "home")
+    alpha_root = tmp_path / "alpha"
+    alpha_root.mkdir()
+    project = ProjectMemoryStore().create("Project Alpha", str(alpha_root), objective="Alpha only")
+    ProjectMemoryStore().switch("telegram:alpha", "Project Alpha")
+    from gateway.run import GatewayRunner
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._outcome_store = None
+    runner._schedule_outcome_run = lambda *_: None
+    result = __import__("asyncio").run(runner._handle_outcome_request(
+        SimpleNamespace(text="/outcome Create README.md and alpha.txt for the selected project."),
+        "Create README.md and alpha.txt for the selected project.",
+        SimpleNamespace(chat_id="1", user_id="u", thread_id=""), "telegram:alpha"))
+    assert "Which project" not in result
+    outcome = runner._outcome_store.get_active("telegram:alpha")
+    assert outcome["project_id"] == project["project_id"]
+    assert outcome["project_root"] == str(alpha_root.resolve())
+    assert json.loads(outcome["project_context"])["project"]["project_name"] == "Project Alpha"
+
+
+def test_unselected_generic_outcome_still_clarifies(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.project_memory.get_hermes_home", lambda: tmp_path / "home")
+    monkeypatch.setattr("gateway.outcome_mode.get_hermes_home", lambda: tmp_path / "home")
+    from gateway.run import GatewayRunner
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._outcome_store = None
+    result = __import__("asyncio").run(runner._handle_outcome_request(
+        SimpleNamespace(text="/outcome Create README.md and hello.txt for the selected project."),
+        "Create README.md and hello.txt for the selected project.",
+        SimpleNamespace(chat_id="1", user_id="u", thread_id=""), "telegram:none"))
+    assert result == "Which project should I use? Send the project name or full path."
 
 
 def test_repository_sha_mismatch_marks_memory_stale(store, tmp_path):

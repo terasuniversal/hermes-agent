@@ -30170,16 +30170,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     async def _handle_outcome_request(self, event, message_text: str, source, session_key: str):
         from gateway.outcome_mode import (OutcomeStore, ensure_project_root,
                                            extract_project, resolve_unique_project)
+        from gateway.project_memory import ProjectMemoryStore
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
         # Prefer the normalized request, but retain the raw event as a
         # defensive fallback so Telegram tokenization cannot erase a binding.
         project = extract_project(message_text) or extract_project(getattr(event, "text", ""))
+        # "for the selected/current project" is a semantic reference, not a
+        # project name.  Resolve it only through this exact session binding.
+        if project and project.casefold().strip(" .") in {"the selected project", "selected project", "the current project", "current project"}:
+            project = None
+        project_id = None
+        project_context = None
         if not project:
-            from gateway.project_memory import ProjectMemoryStore
             selected = await asyncio.to_thread(ProjectMemoryStore().selected, session_key)
             if selected:
+                if selected.get("stale") or not Path(selected["workspace_root"]).is_dir():
+                    return "Selected project is unavailable or stale. Choose another project."
                 project = selected["workspace_root"]
+                project_id = selected["project_id"]
+                project_context = await asyncio.to_thread(ProjectMemoryStore().context, project_id, message_text)
         project_root = None
         project_name = project
         if project and (":" in project or "\\" in project or project.startswith("/")):
@@ -30187,14 +30197,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             project_name = Path(project_root).name
         elif project:
             match = resolve_unique_project(project, getattr(self, "_outcome_known_projects", []))
+            if not match:
+                candidates = await asyncio.to_thread(ProjectMemoryStore().resolve, project)
+                if len(candidates) == 1:
+                    match = {"root": candidates[0]["workspace_root"], "name": candidates[0]["project_name"], "project_id": candidates[0]["project_id"]}
             if match:
                 project_root = ensure_project_root(match["root"], message_text)
                 project_name = match.get("name") or Path(project_root).name
+                project_id = match.get("project_id")
+                if project_id:
+                    project_context = await asyncio.to_thread(ProjectMemoryStore().context, project_id, message_text)
         outcome = await asyncio.to_thread(
             store.create, session_key=session_key, chat_id=source.chat_id,
             thread_id=getattr(source, "thread_id", None) or "", user_id=source.user_id,
             request=message_text, project_name=project_name, project_root=project_root,
             provider="openai-codex", model="gpt-5.6-luna",
+            project_id=project_id, project_context=project_context,
         )
         if outcome["status"] == "WAITING_FOR_USER":
             return outcome["clarification_question"]
