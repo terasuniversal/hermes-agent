@@ -343,9 +343,38 @@ def test_checks_classify_pending_pass_and_fail(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "get", lambda _: row)
     seen = []
     monkeypatch.setattr(store, "update", lambda *a, **k: seen.append(k))
-    values = iter(("[{\"state\":\"PENDING\"}]", "[{\"state\":\"SUCCESS\"}]", "[{\"state\":\"FAILURE\"}]"))
+    values = iter((
+        "[{\"state\":\"PENDING\"}]", "[{\"state\":\"PENDING\"}]",
+        "[{\"state\":\"SUCCESS\"}]", "[{\"state\":\"SUCCESS\"}]",
+        "[{\"state\":\"FAILURE\"}]", "[{\"state\":\"FAILURE\"}]",
+    ))
     monkeypatch.setattr(devops, "_gh", lambda *a, **k: next(values))
     engine = devops.DevOpsEngine(store)
     assert engine.inspect_checks("x")["status"] == "PENDING"
     assert engine.inspect_checks("x")["status"] == "PASS"
     assert engine.inspect_checks("x")["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("all_checks", "required_checks", "expected"),
+    [
+        ([], [], "NO_CHECKS_REQUIRED"),
+        ([{"state": "PENDING"}], [], "OPTIONAL_PENDING"),
+        ([{"state": "PENDING"}], [{"state": "PENDING"}], "PENDING"),
+        ([{"state": "SUCCESS"}], [{"state": "SUCCESS"}], "PASS"),
+        ([{"state": "FAILURE"}], [{"state": "FAILURE"}], "FAIL"),
+        ([{"state": "CANCELLED"}], [{"state": "CANCELLED"}], "FAIL"),
+    ],
+)
+def test_check_policy_distinguishes_required_and_optional(monkeypatch, tmp_path, all_checks, required_checks, expected):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "pr_number": 1, "repository_root": str(tmp_path)}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *a, **k: updates.append((a, k)))
+    values = iter((json.dumps(all_checks), json.dumps(required_checks)))
+    monkeypatch.setattr(devops, "_gh", lambda *a, **k: next(values))
+    result = devops.DevOpsEngine(store).inspect_checks("x")
+    assert result["status"] == expected
+    expected_state = "BLOCKED" if expected == "FAIL" else "WAITING_FOR_CHECKS" if expected == "PENDING" else "WAITING_FOR_APPROVAL"
+    assert updates[-1][0][1] == expected_state

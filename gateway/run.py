@@ -30209,10 +30209,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not args or args.lower() == "status":
             if not outcome:
                 if devops_outcome:
+                    checks = devops_outcome.get("checks_status") or "not inspected"
+                    checks_label = "No required checks" if checks == "NO_CHECKS_REQUIRED" else checks
+                    merge = "WAITING_FOR_APPROVAL" if checks in {"NO_CHECKS_REQUIRED", "PASS", "OPTIONAL_PASS", "OPTIONAL_PENDING"} else "BLOCKED"
                     return (f"Project: {devops_outcome['project_name']}\n"
                             f"Branch: {devops_outcome['working_branch']}\n"
                             f"GitHub: {devops_outcome['status']}\n"
-                            f"PR: {devops_outcome.get('pr_number') or 'not opened'}")
+                            f"PR: {devops_outcome.get('pr_number') or 'not opened'}\n"
+                            f"Checks: {checks_label}\nMerge: {merge}")
                 return "No active outcome."
             done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
             tasks = await asyncio.to_thread(store.tasks, outcome["outcome_id"])
@@ -30266,7 +30270,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if args.lower() == "merge":
                     await asyncio.to_thread(engine.request_merge_approval, existing["outcome_id"])
                     return f"PR #{existing['pr_number']} ready. Checks: {existing.get('checks_status') or 'PENDING'}. Approval required to merge."
-                return f"Project: {existing['project_name']}\nBranch: {existing['working_branch']}\nGitHub: {existing['status']}\nPR: {existing.get('pr_number') or 'not opened'}"
+                checks = existing.get("checks_status") or "not inspected"
+                checks_label = "No required checks" if checks == "NO_CHECKS_REQUIRED" else checks
+                merge = "WAITING_FOR_APPROVAL" if checks in {"NO_CHECKS_REQUIRED", "PASS", "OPTIONAL_PASS", "OPTIONAL_PENDING"} else "BLOCKED"
+                return (f"Project: {existing['project_name']}\nBranch: {existing['working_branch']}\n"
+                        f"GitHub: {existing['status']}\nPR: {existing.get('pr_number') or 'not opened'}\n"
+                        f"Checks: {checks_label}\nMerge: {merge}")
             binding = parse_devops_request(args)
             outcome = await asyncio.to_thread(
                 store.create, session_key=session_key, chat_id=str(source.chat_id),

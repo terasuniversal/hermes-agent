@@ -534,13 +534,35 @@ class DevOpsEngine:
         row = self.store.get(outcome_id)
         if not row or not row.get("pr_number"):
             raise ValueError("PR is not open")
-        raw = _gh(Path(row["repository_root"]), "pr", "checks", str(row["pr_number"]), "--json", "state", check=False)
+        root = Path(row["repository_root"])
+        raw = _gh(root, "pr", "checks", str(row["pr_number"]), "--json", "state,bucket,name", check=False)
+        required_raw = _gh(root, "pr", "checks", str(row["pr_number"]), "--required", "--json", "state,bucket,name", check=False)
         checks = json.loads(raw or "[]")
-        states = {str(item.get("state", "")).upper() for item in checks}
-        status = "FAIL" if states & {"FAILURE", "ERROR", "CANCELLED"} else "PASS" if states and states <= {"SUCCESS", "SKIPPED"} else "PENDING"
-        next_state = "WAITING_FOR_CHECKS" if status == "PENDING" else "BLOCKED" if status in {"FAIL", "CANCELLED"} else "PR_OPEN"
+        required = json.loads(required_raw or "[]")
+        required_states = {str(item.get("state", "")).upper() for item in required}
+        all_states = {str(item.get("state", "")).upper() for item in checks}
+        if not required and not checks:
+            status = "NO_CHECKS_REQUIRED"
+            next_state = "WAITING_FOR_APPROVAL"
+        elif not required:
+            if all_states & {"FAILURE", "ERROR", "CANCELLED"}:
+                status = "OPTIONAL_FAIL"
+            elif all_states and all_states <= {"SUCCESS", "SKIPPED"}:
+                status = "OPTIONAL_PASS"
+            else:
+                status = "OPTIONAL_PENDING"
+            next_state = "WAITING_FOR_APPROVAL"
+        elif required_states & {"FAILURE", "ERROR", "CANCELLED"}:
+            status = "FAIL"
+            next_state = "BLOCKED"
+        elif required_states and required_states <= {"SUCCESS", "SKIPPED"}:
+            status = "PASS"
+            next_state = "WAITING_FOR_APPROVAL"
+        else:
+            status = "PENDING"
+            next_state = "WAITING_FOR_CHECKS"
         self.store.update(outcome_id, next_state, checks_status=status, error_message=None if status == "PASS" else f"Checks: {status}")
-        return {"status": status, "checks": checks}
+        return {"status": status, "checks": checks, "required": required, "all_states": sorted(all_states)}
 
     def request_merge_approval(self, outcome_id: str) -> dict[str, Any]:
         row = self.store.get(outcome_id)
