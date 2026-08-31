@@ -1,4 +1,6 @@
-from gateway.outcome_mode import OutcomeEngine, OutcomeStore, build_plan, extract_project, is_outcome_request
+from gateway.outcome_mode import (OutcomeEngine, OutcomeStore, assert_write_is_within_root,
+                                   build_plan, ensure_project_root, extract_project,
+                                   is_outcome_request)
 
 
 def _store(tmp_path, monkeypatch):
@@ -16,6 +18,41 @@ def test_request_detection_and_project_binding():
     assert is_outcome_request("Hermes, prepare the Exam Trainer module for trainer")
     assert extract_project("build a module for Exam Trainer") == "Exam Trainer"
     assert extract_project("build a module") is None
+
+
+def test_explicit_nonexistent_root_is_created_and_authoritative(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    root = ensure_project_root(str(tmp_path / "sandbox-v3"), "create a demo project")
+    outcome = store.create(session_key="telegram:1", chat_id="1", thread_id="7", user_id="u",
+                           request="create README hello.txt completion report", project_name="sandbox-v3",
+                           project_root=root)
+    assert root and (tmp_path / "sandbox-v3").is_dir()
+    assert outcome["project_root"] == str((tmp_path / "sandbox-v3").resolve())
+    assert "sandbox-v3" in outcome["project_root"]
+
+
+def test_writes_outside_bound_root_are_blocked(tmp_path):
+    root = tmp_path / "root"; root.mkdir()
+    assert_write_is_within_root(str(root / "ok.txt"), str(root))
+    import pytest
+    with pytest.raises(PermissionError):
+        assert_write_is_within_root(str(tmp_path / "outside.txt"), str(root))
+
+
+def test_missing_artifact_prevents_completion_and_verified_artifacts_are_reported(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    root = ensure_project_root(str(tmp_path / "project"), "create project")
+    outcome = store.create(session_key="s", chat_id="1", thread_id="", user_id="u",
+                           request="create README hello.txt completion report", project_name="project", project_root=root)
+    engine = OutcomeEngine(store, lambda *_: "ok")
+    assert engine.run(outcome["outcome_id"])["status"] == "FAILED"
+    for name in ("README.md", "hello.txt", "completion-report.md"):
+        (tmp_path / "project" / name).write_text(name, encoding="utf-8")
+    outcome = store.create(session_key="s2", chat_id="1", thread_id="", user_id="u",
+                           request="create README hello.txt completion report", project_name="project", project_root=root)
+    result = engine.run(outcome["outcome_id"])
+    assert result["status"] == "COMPLETED"
+    assert "Verified artifacts:" in result["completion_summary"]
 
 
 def test_three_tasks_complete_in_dependency_order(tmp_path, monkeypatch):

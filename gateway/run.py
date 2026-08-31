@@ -30159,14 +30159,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     # ------------------------------------------------------------------
 
     async def _handle_outcome_request(self, event, message_text: str, source, session_key: str):
-        from gateway.outcome_mode import OutcomeEngine, OutcomeStore, extract_project
+        from gateway.outcome_mode import OutcomeEngine, OutcomeStore, ensure_project_root, extract_project
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
         project = extract_project(message_text)
+        project_root = None
+        project_name = project
+        if project and (":" in project or "\\" in project or project.startswith("/")):
+            project_root = ensure_project_root(project, message_text)
+            project_name = Path(project_root).name
         outcome = await asyncio.to_thread(
             store.create, session_key=session_key, chat_id=source.chat_id,
             thread_id=getattr(source, "thread_id", None) or "", user_id=source.user_id,
-            request=message_text, project_name=project,
+            request=message_text, project_name=project_name, project_root=project_root,
             provider="openai-codex", model="gpt-5.6-luna",
         )
         if outcome["status"] == "WAITING_FOR_USER":
@@ -30225,10 +30230,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # safeguards and avoids serializing a coroutine across a pause.
             async def _child_turn():
                 key = outcome["session_key"]
-                result = await self._run_agent(
-                    child["objective"], "", [], source, key,
-                    session_key=key, task_runtime_task_id=child["task_id"],
-                )
+                from tools.terminal_tool import register_task_env_overrides, clear_task_env_overrides
+                root = outcome.get("project_root")
+                if root:
+                    register_task_env_overrides(child["task_id"], {"cwd": root, "cwd_source": "session"})
+                try:
+                    result = await self._run_agent(
+                        child["objective"],
+                        f"The authoritative project root for this outcome is {root}. All writes must remain under it.",
+                        [], source, key, session_key=key, task_runtime_task_id=child["task_id"],
+                    )
+                finally:
+                    if root:
+                        clear_task_env_overrides(child["task_id"])
                 return result.get("final_response", "completed") if isinstance(result, dict) else str(result)
             return asyncio.run(_child_turn())
 
@@ -30236,7 +30250,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
             adapter = self._adapter_for_source(source)
             if adapter:
-                await adapter.send(str(source.chat_id), "Outcome completed: all planned tasks finished.", metadata=self._thread_metadata_for_source(source))
+                summary = result.get("completion_summary") or "all planned tasks finished."
+                await adapter.send(str(source.chat_id), f"Outcome completed — {summary}", metadata=self._thread_metadata_for_source(source))
 
     async def _run_agent(
         self,

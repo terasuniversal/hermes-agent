@@ -41,7 +41,11 @@ def _connect() -> sqlite3.Connection:
                  "completion_summary TEXT, error_message TEXT, clarification_question TEXT, "
                  "approval_reason TEXT, provider TEXT, model TEXT, delivery_status TEXT NOT NULL DEFAULT 'pending', "
                  "delivery_attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
-                 "completed_at REAL)")
+                 "completed_at REAL, expected_artifacts TEXT NOT NULL DEFAULT '[]', verified_artifacts TEXT NOT NULL DEFAULT '[]')")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(telegram_outcomes)")}
+    for name, definition in (("expected_artifacts", "TEXT NOT NULL DEFAULT '[]'"), ("verified_artifacts", "TEXT NOT NULL DEFAULT '[]'")):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE telegram_outcomes ADD COLUMN {name} {definition}")
     conn.execute("CREATE TABLE IF NOT EXISTS telegram_outcome_tasks ("
                  "task_id TEXT PRIMARY KEY, outcome_id TEXT NOT NULL, ordinal INTEGER NOT NULL, title TEXT NOT NULL, "
                  "objective TEXT NOT NULL, status TEXT NOT NULL, dependencies TEXT NOT NULL DEFAULT '[]', "
@@ -61,6 +65,12 @@ def _now() -> float:
     return time.time()
 
 
+def normalize_project_root(value: Optional[str]) -> Optional[str]:
+    if not value or not str(value).strip():
+        return None
+    return str(Path(value.strip().strip('`"')).expanduser().resolve(strict=False))
+
+
 def is_outcome_request(text: str) -> bool:
     value = (text or "").strip().lower()
     if value.startswith("/outcome"):
@@ -69,11 +79,71 @@ def is_outcome_request(text: str) -> bool:
 
 
 def extract_project(text: str) -> Optional[str]:
+    explicit = re.search(r"(?:project\s+path|workspace\s+path|path)\s*:\s*([^\r\n]+)", text or "", re.I)
+    if explicit:
+        return normalize_project_root(explicit.group(1).strip().rstrip("."))
     match = re.search(r"\b(?:for|in|untuk|project)\s+([A-Za-z0-9][A-Za-z0-9 _.-]{1,60})", text or "", re.I)
     if not match:
         return None
     value = re.split(r"\s+(?:with|and|so that|to)\s+", match.group(1), maxsplit=1, flags=re.I)[0].strip(" .")
     return value or None
+
+
+def expected_artifacts(request: str) -> list[str]:
+    value = (request or "").lower()
+    expected = []
+    if "readme" in value:
+        expected.append("README.md")
+    if "hello.txt" in value:
+        expected.append("hello.txt")
+    if "completion report" in value or "completion-report" in value:
+        expected.append("completion-report.md")
+    return expected
+
+
+def ensure_project_root(root: Optional[str], request: str) -> Optional[str]:
+    root = normalize_project_root(root)
+    if not root:
+        return None
+    path = Path(root)
+    if not path.exists():
+        if re.search(r"\b(create|build|prepare|set up|implement)\b", request or "", re.I):
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            raise FileNotFoundError(f"Project root does not exist: {root}")
+    if not path.is_dir():
+        raise NotADirectoryError(root)
+    return str(path)
+
+
+def assert_write_is_within_root(path: str, root: str) -> Path:
+    candidate = Path(path).expanduser().resolve(strict=False)
+    boundary = Path(root).expanduser().resolve(strict=False)
+    try:
+        candidate.relative_to(boundary)
+    except ValueError as exc:
+        raise PermissionError(f"write outside bound project root: {candidate}") from exc
+    return candidate
+
+
+def verify_artifacts(outcome: dict[str, Any]) -> list[str]:
+    root = outcome.get("project_root")
+    required = json.loads(outcome.get("expected_artifacts") or "[]")
+    if not required:
+        return []
+    if not root or not Path(root).is_dir():
+        raise FileNotFoundError(f"bound project root is missing: {root or '(none)'}")
+    found = []
+    for relative in required:
+        candidates = [relative, "README" if relative == "README.md" else relative]
+        for item in candidates:
+            target = assert_write_is_within_root(str(Path(root) / item), root)
+            if target.is_file():
+                found.append(str(target))
+                break
+        else:
+            raise FileNotFoundError(f"required artifact missing: {relative}")
+    return found
 
 
 def build_plan(goal: str) -> list[dict[str, Any]]:
@@ -89,12 +159,13 @@ class OutcomeStore:
     def create(self, *, session_key: str, chat_id: str, thread_id: str, user_id: str, request: str,
                project_name: Optional[str], project_root: Optional[str] = None, repository: Optional[str] = None,
                provider: str = "openai-codex", model: str = "") -> dict[str, Any]:
+        project_root = normalize_project_root(project_root)
         oid, now = f"out_{uuid.uuid4().hex}", _now()
         status = "WAITING_FOR_USER" if not project_name else "READY"
         question = "Which project or workspace should I use for this outcome?" if not project_name else None
         with _LOCK, _connect() as conn:
-            conn.execute("INSERT INTO telegram_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None))
+            conn.execute("INSERT INTO telegram_outcomes (outcome_id,platform,chat_id,thread_id,session_key,user_id,project_name,project_root,repository,original_request,normalized_goal,status,current_task_id,completion_summary,error_message,clarification_question,approval_reason,provider,model,delivery_status,delivery_attempts,created_at,updated_at,completed_at,expected_artifacts,verified_artifacts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None, json.dumps(expected_artifacts(request)), "[]"))
             if project_name:
                 for i, item in enumerate(build_plan(request)):
                     conn.execute("INSERT INTO telegram_outcome_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -167,7 +238,15 @@ class OutcomeStore:
     def finish_if_done(self, outcome_id: str, summary: str = "") -> bool:
         with _LOCK, _connect() as conn:
             if conn.execute("SELECT COUNT(*) FROM telegram_outcome_tasks WHERE outcome_id=? AND status != 'COMPLETED'", (outcome_id,)).fetchone()[0] == 0:
-                return conn.execute("UPDATE telegram_outcomes SET status='COMPLETED', completion_summary=?, completed_at=?, updated_at=? WHERE outcome_id=? AND status != 'COMPLETED'", (summary, _now(), _now(), outcome_id)).rowcount == 1
+                outcome = _row(conn.execute("SELECT * FROM telegram_outcomes WHERE outcome_id=?", (outcome_id,)).fetchone())
+                try:
+                    verified = verify_artifacts(outcome or {})
+                except (FileNotFoundError, PermissionError) as exc:
+                    conn.execute("UPDATE telegram_outcomes SET status='FAILED', error_message=?, updated_at=? WHERE outcome_id=?", (str(exc), _now(), outcome_id))
+                    return False
+                actual = "\n".join(f"- {item}" for item in verified)
+                final_summary = summary + (f"\nVerified artifacts:\n{actual}" if actual else "")
+                return conn.execute("UPDATE telegram_outcomes SET status='COMPLETED', completion_summary=?, verified_artifacts=?, completed_at=?, updated_at=? WHERE outcome_id=? AND status != 'COMPLETED'", (final_summary, json.dumps(verified), _now(), _now(), outcome_id)).rowcount == 1
         return False
 
     def fail(self, outcome_id: str, error: str) -> None:
