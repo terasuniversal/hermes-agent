@@ -33149,6 +33149,16 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             "PID file race lost to another gateway instance. Exiting."
         )
         return False
+    logger.info(
+        "Gateway startup source_root=%s branch=%s commit=%s dirty=%s python=%s pid=%s parent_pid=%s",
+        os.environ.get("HERMES_GATEWAY_SOURCE_ROOT"),
+        os.environ.get("HERMES_GATEWAY_SOURCE_BRANCH"),
+        os.environ.get("HERMES_GATEWAY_SOURCE_COMMIT"),
+        os.environ.get("HERMES_GATEWAY_SOURCE_DIRTY", "unknown"),
+        sys.executable,
+        os.getpid(),
+        os.getppid(),
+    )
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
 

@@ -976,6 +976,15 @@ class TestWindowlessGatewayRestartSpec:
         # genuinely Windows here.
         with mock.patch.object(
             gw, "_stable_gateway_working_dir", return_value="C:/hermes"
+        ), mock.patch.object(
+            gw,
+            "_resolve_stable_gateway_runtime",
+            return_value=gw._StableGatewayRuntime(
+                Path("C:/hermes-agent"),
+                Path("C:/venv/Scripts/python.exe"),
+                "main",
+                "abc123",
+            ),
         ), mock.patch(
             "hermes_cli.config.get_hermes_home", return_value="C:/hermes"
         ):
@@ -983,7 +992,7 @@ class TestWindowlessGatewayRestartSpec:
 
         # Interpreter is kept as the console python — hidden-console launch,
         # no pythonw swap.
-        assert new_argv[0] == "C:/venv/Scripts/python.exe"
+        assert Path(new_argv[0]) == Path("C:/venv/Scripts/python.exe")
         # Everything after the interpreter is byte-for-byte preserved.
         assert new_argv[1:] == argv[1:]
         assert cwd == "C:/hermes"

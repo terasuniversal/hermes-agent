@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -64,6 +65,115 @@ _TASK_DESCRIPTION = "Hermes Agent Gateway - Messaging Platform Integration"
 _TASK_LOGON_DELAY = "PT30S"
 _TASK_RESTART_INTERVAL = "PT1M"
 _TASK_RESTART_COUNT = 999
+_SERVICE_CHECKOUT_RELATIVE = ("gateway-service", "repo")
+_SERVICE_APPROVAL_FILENAME = "approved-runtime.json"
+
+
+@dataclass(frozen=True)
+class _StableGatewayRuntime:
+    """The only checkout/runtime allowed to own the Windows gateway task."""
+
+    checkout: Path
+    python: Path
+    branch: str
+    commit: str
+
+
+def _git_text(checkout: Path, *args: str) -> str:
+    """Read small pieces of checkout metadata without mutating the tree."""
+    result = subprocess.run(
+        ["git", "-C", str(checkout), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+        creationflags=windows_hide_flags(),
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or "git metadata lookup failed").strip())
+    return (result.stdout or "").strip()
+
+
+def _service_checkout_path() -> Path:
+    """Return the dedicated checkout used by the Windows gateway service."""
+    from hermes_cli.config import get_hermes_home
+
+    return Path(get_hermes_home()).joinpath(*_SERVICE_CHECKOUT_RELATIVE).resolve()
+
+
+def _service_approval_path() -> Path:
+    from hermes_cli.config import get_hermes_home
+
+    return Path(get_hermes_home()) / "gateway-service" / _SERVICE_APPROVAL_FILENAME
+
+
+def _resolve_stable_gateway_runtime(project_root: Path | None = None) -> _StableGatewayRuntime:
+    """Resolve and validate the approved dedicated Windows service checkout.
+
+    ``project_root`` is retained only for test/caller compatibility; it is
+    deliberately ignored for production resolution. A gateway task must never
+    be generated from a development worktree or from the canonical checkout.
+    The approval manifest pins both branch and commit, and the checkout must
+    be clean and exactly at that commit. Missing or mismatched approval fails
+    closed instead of starting mixed code.
+    """
+    checkout = _service_checkout_path()
+    approval_path = _service_approval_path()
+    if not approval_path.is_file():
+        raise RuntimeError(
+            f"Gateway service approval manifest is missing: {approval_path}"
+        )
+    try:
+        import json
+
+        # Windows PowerShell 5.1's ``Set-Content -Encoding UTF8`` emits a
+        # BOM.  ``utf-8-sig`` accepts both that legacy output and normal
+        # BOM-free UTF-8 manifests while preserving fail-closed validation.
+        approval = json.loads(approval_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Gateway service approval manifest is unreadable: {exc}") from exc
+    if not isinstance(approval, dict):
+        raise RuntimeError("Gateway service approval manifest must be a JSON object")
+    approved_branch = str(approval.get("branch") or "").strip()
+    approved_commit = str(approval.get("commit") or "").strip().lower()
+    if not approved_branch or not re.fullmatch(r"[0-9a-f]{40}", approved_commit):
+        raise RuntimeError("Gateway service approval must contain branch and 40-character commit")
+    approved_checkout = str(approval.get("checkout") or "").strip()
+    if approved_checkout and Path(approved_checkout).resolve() != checkout:
+        raise RuntimeError("Gateway service approval checkout path does not match service checkout")
+    if not checkout.is_dir() or not (checkout / ".git").exists():
+        raise RuntimeError(f"Gateway service checkout is missing: {checkout}")
+
+    last_error = "no candidate checkout found"
+    try:
+        branch = _git_text(checkout, "branch", "--show-current")
+        if branch != approved_branch:
+            last_error = f"checkout branch is {branch or '<detached>'}, approved branch is {approved_branch}"
+        dirty = _git_text(checkout, "status", "--porcelain", "--untracked-files=all")
+        if dirty:
+            last_error = "checkout has uncommitted or untracked files"
+        commit = _git_text(checkout, "rev-parse", "HEAD").lower()
+        if commit != approved_commit:
+            last_error = f"checkout commit is {commit}, approved commit is {approved_commit}"
+        if last_error != "no candidate checkout found":
+            raise RuntimeError(last_error)
+        approved_python = str(approval.get("python") or "").strip()
+        python_candidates = (
+            Path(approved_python) if approved_python else Path(""),
+            checkout / ".venv" / "Scripts" / "python.exe",
+            checkout / "venv" / "Scripts" / "python.exe",
+        )
+        python = next((path for path in python_candidates if path.is_file()), None)
+        if python is None:
+            raise RuntimeError(f"{checkout} has no supported Windows Python environment")
+        return _StableGatewayRuntime(checkout, python, branch, commit)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            "Gateway service checkout validation failed; refusing background startup: "
+            f"{exc}"
+        ) from exc
 
 
 def _schtasks_encoding() -> str:
@@ -392,6 +502,10 @@ def _build_gateway_cmd_script(
     working_dir: str,
     hermes_home: str,
     profile_arg: str,
+    *,
+    source_root: str | None = None,
+    source_branch: str | None = None,
+    source_commit: str | None = None,
 ) -> str:
     """Build the ``gateway.cmd`` wrapper content (CRLF-terminated).
 
@@ -415,6 +529,13 @@ def _build_gateway_cmd_script(
     lines.append(f'set "HERMES_HOME={hermes_home}"')
     lines.append('set "PYTHONIOENCODING=utf-8"')
     lines.append('set "HERMES_GATEWAY_DETACHED=1"')
+    if source_root:
+        lines.append(f'set "HERMES_GATEWAY_SOURCE_ROOT={source_root}"')
+    if source_branch:
+        lines.append(f'set "HERMES_GATEWAY_SOURCE_BRANCH={source_branch}"')
+    if source_commit:
+        lines.append(f'set "HERMES_GATEWAY_SOURCE_COMMIT={source_commit}"')
+    lines.append('set "HERMES_GATEWAY_SOURCE_DIRTY=0"')
     python_exe_path, venv_dir, extra_pythonpath = _resolve_detached_python(python_path)
     # VIRTUAL_ENV lets the gateway's own python detection find the venv
     # if someone imports hermes_constants-based logic during startup.
@@ -454,6 +575,10 @@ def _build_gateway_vbs_script(
     working_dir: str,
     hermes_home: str,
     profile_arg: str,
+    *,
+    source_root: str | None = None,
+    source_branch: str | None = None,
+    source_commit: str | None = None,
 ) -> str:
     """Build a hidden-console ``gateway.vbs`` launcher (CRLF-terminated).
 
@@ -479,12 +604,19 @@ def _build_gateway_vbs_script(
     """
     python_exe_path, venv_dir, extra_pythonpath = _resolve_detached_python(python_path)
 
-    prog_args = [python_exe_path, "-m", "hermes_cli.main"]
+    prog_args = ["-m", "hermes_cli.main"]
     if profile_arg:
         prog_args.extend(profile_arg.split())
     prog_args.extend(["gateway", "run"])
     # list2cmdline gives CreateProcess-correct quoting for WScript.Shell.Run.
-    command_line = subprocess.list2cmdline(prog_args)
+    capture_args = [
+        python_exe_path,
+        "-m",
+        "hermes_cli.windows_gateway_launcher",
+        "--",
+        *prog_args,
+    ]
+    command_line = subprocess.list2cmdline(capture_args)
 
     repo_root = _preserve_hermes_home_path(Path(__file__).resolve().parent.parent)
     static_pythonpath = os.pathsep.join(
@@ -500,6 +632,9 @@ def _build_gateway_vbs_script(
         f"env.Item({_quote_vbs_string('HERMES_HOME')}) = {_quote_vbs_string(hermes_home)}",
         f"env.Item({_quote_vbs_string('PYTHONIOENCODING')}) = {_quote_vbs_string('utf-8')}",
         f"env.Item({_quote_vbs_string('HERMES_GATEWAY_DETACHED')}) = {_quote_vbs_string('1')}",
+        f"env.Item({_quote_vbs_string('HERMES_GATEWAY_SOURCE_DIRTY')}) = {_quote_vbs_string('0')}",
+        f"env.Item({_quote_vbs_string('HERMES_GATEWAY_LOG_DIR')}) = {_quote_vbs_string(str(Path(hermes_home) / 'gateway-service' / 'logs'))}",
+        f"env.Item({_quote_vbs_string('HERMES_GATEWAY_WORKING_DIR')}) = {_quote_vbs_string(working_dir)}",
         f"env.Item({_quote_vbs_string('VIRTUAL_ENV')}) = {_quote_vbs_string(_preserve_hermes_home_path(venv_dir))}",
         # Mirror the cmd wrapper's ``PYTHONPATH=<static>;%PYTHONPATH%``: chain onto
         # whatever PYTHONPATH the task environment already carries, at runtime.
@@ -515,6 +650,17 @@ def _build_gateway_vbs_script(
         # descendants, so nothing ever flashes.
         f"sh.Run {_quote_vbs_string(command_line)}, 0, False",
     ]
+    metadata_lines = []
+    for name, value in (
+        ("HERMES_GATEWAY_SOURCE_ROOT", source_root),
+        ("HERMES_GATEWAY_SOURCE_BRANCH", source_branch),
+        ("HERMES_GATEWAY_SOURCE_COMMIT", source_commit),
+    ):
+        if value:
+            metadata_lines.append(
+                f"env.Item({_quote_vbs_string(name)}) = {_quote_vbs_string(value)}"
+            )
+    lines[8:8] = metadata_lines
     return "\r\n".join(lines) + "\r\n"
 
 
@@ -547,18 +693,23 @@ def _write_task_script() -> Path:
     _assert_windows()
     # Local imports to avoid circular-init at module load time.
     from hermes_cli.config import get_hermes_home
-    from hermes_cli.gateway import (
-        PROJECT_ROOT,
-        _profile_arg,
-        get_python_path,
-    )
+    from hermes_cli.gateway import _profile_arg
 
-    python_path = _preserve_hermes_home_path(get_python_path())
-    working_dir = _stable_gateway_working_dir(PROJECT_ROOT)
+    runtime = _resolve_stable_gateway_runtime()
+    python_path = _preserve_hermes_home_path(runtime.python)
+    working_dir = _stable_gateway_working_dir(runtime.checkout)
     hermes_home = str(Path(get_hermes_home()))
     profile_arg = _profile_arg(hermes_home)
 
-    content = _build_gateway_cmd_script(python_path, working_dir, hermes_home, profile_arg)
+    content = _build_gateway_cmd_script(
+        python_path,
+        working_dir,
+        hermes_home,
+        profile_arg,
+        source_root=str(runtime.checkout),
+        source_branch=runtime.branch,
+        source_commit=runtime.commit,
+    )
     script_path = get_task_script_path()
     tmp = script_path.with_suffix(".tmp")
     tmp.write_text(content, encoding="utf-8", newline="")
@@ -567,7 +718,15 @@ def _write_task_script() -> Path:
     # Also render the console-less .vbs launcher used by Scheduled Task and the
     # Startup-folder fallback via wscript.exe (issue #45599 fix A). The .cmd
     # wrapper stays as a generated helper/compatibility artifact.
-    vbs_content = _build_gateway_vbs_script(python_path, working_dir, hermes_home, profile_arg)
+    vbs_content = _build_gateway_vbs_script(
+        python_path,
+        working_dir,
+        hermes_home,
+        profile_arg,
+        source_root=str(runtime.checkout),
+        source_branch=runtime.branch,
+        source_commit=runtime.commit,
+    )
     vbs_path = script_path.with_suffix(".vbs")
     vbs_tmp = vbs_path.with_name(vbs_path.name + ".tmp")
     vbs_tmp.write_text(vbs_content, encoding="utf-8", newline="")
@@ -791,17 +950,14 @@ def _build_gateway_argv() -> tuple[list[str], str, dict[str, str]]:
     """
     _assert_windows()
     from hermes_cli.config import get_hermes_home
-    from hermes_cli.gateway import (
-        PROJECT_ROOT,
-        _profile_arg,
-        get_python_path,
-    )
+    from hermes_cli.gateway import _profile_arg
 
+    runtime = _resolve_stable_gateway_runtime()
     python_exe, venv_dir, extra_pythonpath = _resolve_detached_python(
-        _preserve_hermes_home_path(get_python_path())
+        _preserve_hermes_home_path(runtime.python)
     )
-    project_root = _preserve_hermes_home_path(PROJECT_ROOT)
-    working_dir = _stable_gateway_working_dir(PROJECT_ROOT)
+    project_root = _preserve_hermes_home_path(runtime.checkout)
+    working_dir = _stable_gateway_working_dir(runtime.checkout)
     hermes_home = str(Path(get_hermes_home()))
     profile_arg = _profile_arg(hermes_home)
 
@@ -814,6 +970,9 @@ def _build_gateway_argv() -> tuple[list[str], str, dict[str, str]]:
         "HERMES_HOME": hermes_home,
         "PYTHONIOENCODING": "utf-8",
         "HERMES_GATEWAY_DETACHED": "1",
+        "HERMES_GATEWAY_SOURCE_ROOT": str(runtime.checkout),
+        "HERMES_GATEWAY_SOURCE_BRANCH": runtime.branch,
+        "HERMES_GATEWAY_SOURCE_COMMIT": runtime.commit,
         "VIRTUAL_ENV": _preserve_hermes_home_path(venv_dir),
     }
     _prepend_pythonpath(
@@ -853,10 +1012,17 @@ def windowless_gateway_restart_spec(
     if sys.platform != "win32":
         return run_argv, "", {}
 
-    from hermes_cli.config import get_hermes_home
-    from hermes_cli.gateway import PROJECT_ROOT
+    # A POSIX-style argv can be passed through update helpers on Windows when
+    # inspecting a Linux service definition. It is not a Windows gateway
+    # restart, and resolving the local stable checkout would be both needless
+    # and surprising.
+    if not re.match(r"^[A-Za-z]:[\\/]", str(run_argv[0])):
+        return run_argv, "", {}
 
-    python_exe = run_argv[0]
+    from hermes_cli.config import get_hermes_home
+
+    runtime = _resolve_stable_gateway_runtime()
+    python_exe = str(runtime.python)
     rest = run_argv[1:]
 
     # Normalize the leading interpreter token and derive the venv layout.
@@ -871,8 +1037,8 @@ def windowless_gateway_restart_spec(
 
     new_argv = [hidden_console_python, *rest]
 
-    working_dir = _stable_gateway_working_dir(PROJECT_ROOT)
-    project_root = str(PROJECT_ROOT)
+    working_dir = _stable_gateway_working_dir(runtime.checkout)
+    project_root = str(runtime.checkout)
     try:
         hermes_home = str(Path(get_hermes_home()).resolve())
     except Exception:
@@ -881,6 +1047,9 @@ def windowless_gateway_restart_spec(
     env_overlay: dict[str, str] = {
         "PYTHONIOENCODING": "utf-8",
         "HERMES_GATEWAY_DETACHED": "1",
+        "HERMES_GATEWAY_SOURCE_ROOT": str(runtime.checkout),
+        "HERMES_GATEWAY_SOURCE_BRANCH": runtime.branch,
+        "HERMES_GATEWAY_SOURCE_COMMIT": runtime.commit,
         "VIRTUAL_ENV": str(venv_dir),
     }
     if hermes_home:

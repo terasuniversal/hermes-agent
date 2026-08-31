@@ -72,6 +72,11 @@ def test_restart_spec_normalizes_legacy_pythonw_argv(tmp_path):
     argv = [str(pythonw), "-m", "hermes_cli.main", "gateway", "run"]
     with mock.patch.object(
         gateway_windows, "_stable_gateway_working_dir", return_value=str(tmp_path)
+    ), mock.patch(
+        "hermes_cli.gateway_windows._resolve_stable_gateway_runtime",
+        return_value=gateway_windows._StableGatewayRuntime(
+            tmp_path, pythonw, "main", "abc123"
+        ),
     ), mock.patch("hermes_cli.config.get_hermes_home", return_value=str(tmp_path)):
         new_argv, cwd, env = gateway_windows.windowless_gateway_restart_spec(list(argv))
 
@@ -84,7 +89,6 @@ def test_restart_spec_normalizes_legacy_pythonw_argv(tmp_path):
 # ---------------------------------------------------------------------------
 # _refresh_windows_gateway_launchers: hermes update regenerates launchers
 # ---------------------------------------------------------------------------
-
 
 
 
