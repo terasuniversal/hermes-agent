@@ -625,11 +625,23 @@ def _record_matches_live_gateway_pid(
 
 
 def _build_pid_record() -> dict:
+    source_root = os.environ.get("HERMES_GATEWAY_SOURCE_ROOT")
+    if not source_root:
+        try:
+            source_root = str(Path(__file__).resolve().parent.parent)
+        except OSError:
+            source_root = None
     return {
         "pid": os.getpid(),
+        "parent_pid": os.getppid(),
         "kind": _GATEWAY_KIND,
         "argv": list(sys.argv),
         "start_time": _get_process_start_time(os.getpid()),
+        "python_executable": sys.executable,
+        "source_root": source_root,
+        "source_branch": os.environ.get("HERMES_GATEWAY_SOURCE_BRANCH"),
+        "source_commit": os.environ.get("HERMES_GATEWAY_SOURCE_COMMIT"),
+        "source_dirty": os.environ.get("HERMES_GATEWAY_SOURCE_DIRTY", "unknown"),
         # Scoped credential locks are machine-global rather than
         # HERMES_HOME-local.  Persist the owning gateway's process home so an
         # explicit cross-profile --replace can place its planned-takeover
@@ -1130,8 +1142,17 @@ def write_runtime_status(
         }
     payload["kind"] = current_record["kind"]
     payload["pid"] = current_record["pid"]
+    payload["parent_pid"] = current_record["parent_pid"]
     payload["argv"] = current_record["argv"]
     payload["start_time"] = current_record["start_time"]
+    for key in (
+        "python_executable",
+        "source_root",
+        "source_branch",
+        "source_commit",
+        "source_dirty",
+    ):
+        payload[key] = current_record.get(key)
     payload["updated_at"] = _utc_now_iso()
     # Re-stamp code identity on every write: the file can outlive the process
     # that created it, and the top-level record must always describe the

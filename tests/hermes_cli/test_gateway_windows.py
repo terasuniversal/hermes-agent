@@ -66,8 +66,13 @@ def test_build_gateway_argv_keeps_venv_console_python_for_uv_venv(monkeypatch, t
 
     import hermes_cli.gateway as gateway
 
-    monkeypatch.setattr(gateway, "PROJECT_ROOT", project)
-    monkeypatch.setattr(gateway, "get_python_path", lambda: str(venv_python))
+    monkeypatch.setattr(
+        gateway_windows,
+        "_resolve_stable_gateway_runtime",
+        lambda project_root=None: gateway_windows._StableGatewayRuntime(
+            project, venv_python, "main", "abc123"
+        ),
+    )
     monkeypatch.setattr(gateway, "_profile_arg", lambda hermes_home: "")
     monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: str(hermes_home))
 
@@ -77,6 +82,65 @@ def test_build_gateway_argv_keeps_venv_console_python_for_uv_venv(monkeypatch, t
     assert cwd == str(hermes_home.resolve())
     assert env_overlay["VIRTUAL_ENV"] == str(project / "venv")
     assert str(project) in env_overlay["PYTHONPATH"].split(gateway_windows.os.pathsep)
+    assert env_overlay["HERMES_GATEWAY_SOURCE_BRANCH"] == "main"
+    assert env_overlay["HERMES_GATEWAY_SOURCE_COMMIT"] == "abc123"
+
+
+def test_service_runtime_rejects_dirty_checkout(monkeypatch, tmp_path):
+    """Background installation must fail closed when the service tree is dirty."""
+    service = tmp_path / "home" / "gateway-service" / "repo"
+    service.mkdir(parents=True)
+    (service / ".git").mkdir()
+    (service / ".venv" / "Scripts").mkdir(parents=True)
+    (service / ".venv" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    approval = service.parent / "approved-runtime.json"
+    approval.write_text(
+        '{"branch":"feat/hermes-telegram-v2-2-background-gateway",'
+        '"commit":"abcdef0123456789abcdef0123456789abcdef01"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: tmp_path / "home")
+
+    def fake_git(checkout, *args):
+        if args[:2] == ("branch", "--show-current"):
+            return "feat/hermes-telegram-v2-2-background-gateway"
+        if args[:2] == ("status", "--porcelain"):
+            return " M gateway/run.py"
+        return "abcdef0123456789abcdef0123456789abcdef01"
+
+    monkeypatch.setattr(gateway_windows, "_git_text", fake_git)
+    with pytest.raises(RuntimeError, match="validation failed"):
+        gateway_windows._resolve_stable_gateway_runtime()
+
+
+def test_service_runtime_requires_approved_exact_commit(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    service = home / "gateway-service" / "repo"
+    service.mkdir(parents=True)
+    (service / ".git").mkdir()
+    python = service / "venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    (home / "gateway-service" / "approved-runtime.json").write_text(
+        '{"branch":"release/v2.2","commit":"' + commit + '"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: home)
+
+    def fake_git(checkout, *args):
+        if args[:2] == ("branch", "--show-current"):
+            return "release/v2.2"
+        if args[:2] == ("status", "--porcelain"):
+            return ""
+        return commit
+
+    monkeypatch.setattr(gateway_windows, "_git_text", fake_git)
+    runtime = gateway_windows._resolve_stable_gateway_runtime()
+    assert runtime.checkout == service.resolve()
+    assert runtime.python == python
+    assert runtime.branch == "release/v2.2"
+    assert runtime.commit == commit
 
 
 @pytest.mark.windows_only
@@ -362,9 +426,6 @@ def test_gateway_vbs_script_is_console_less(monkeypatch):
 # the gateway's marker-watcher thread to drain + exit cleanly, then escalates
 # to taskkill if drain times out.
 # ---------------------------------------------------------------------------
-
-
-
 
 
 
