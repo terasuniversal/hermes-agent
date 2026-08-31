@@ -26,6 +26,14 @@ def test_request_detection_and_project_binding():
     assert extract_project("build a module") is None
 
 
+def test_embedded_windows_project_paths_take_precedence():
+    assert extract_project(r"In project C:\Users\PC\sandbox-v3, prepare files").endswith("sandbox-v3")
+    assert extract_project(r"Project: C:\Users\PC\sandbox-v3, prepare files").endswith("sandbox-v3")
+    assert extract_project(r'under "C:\Users\PC\My Demo Project" prepare files').endswith("My Demo Project")
+    assert extract_project(r"workspace C:\Users\PC\My Demo Project, prepare files").endswith("My Demo Project")
+    assert extract_project("create files for my new demo project") == "my new demo project"
+
+
 def test_unique_project_resolution_and_ambiguous_name():
     projects = [{"name": "Demo", "root": "C:/projects/demo"}, {"name": "Other", "root": "C:/projects/other"}]
     assert resolve_unique_project("Demo", projects)["root"].endswith("demo")

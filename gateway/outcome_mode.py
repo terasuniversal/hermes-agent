@@ -79,9 +79,22 @@ def is_outcome_request(text: str) -> bool:
 
 
 def extract_project(text: str) -> Optional[str]:
-    explicit = re.search(r"(?:project\s+path|workspace\s+path|path)\s*:\s*([^\r\n]+)", text or "", re.I)
+    value = text or ""
+    # Explicit Windows roots take precedence over all name-based extraction.
+    # Quoted forms permit spaces and punctuation; unquoted forms terminate at
+    # natural sentence/list delimiters while preserving spaces in folder names.
+    quoted = re.search(
+        r"(?:in\s+project|project\s+path|project|under|workspace|path)\s*:?\s*['\"]([A-Za-z]:\\[^'\"]+)['\"]",
+        value, re.I,
+    )
+    if quoted:
+        return normalize_project_root(quoted.group(1).strip())
+    explicit = re.search(
+        r"(?:in\s+project|project\s+path|project|under|workspace|path)\s*:?\s*(?P<root>[A-Za-z]:\\[^,\]\)\r\n]+)",
+        value, re.I,
+    )
     if explicit:
-        return normalize_project_root(explicit.group(1).strip().rstrip("."))
+        return normalize_project_root(explicit.group("root").strip().rstrip("."))
     match = re.search(r"\b(?:for|in|untuk|project)\s+([A-Za-z0-9][A-Za-z0-9 _.-]{1,60})", text or "", re.I)
     if not match:
         return None
