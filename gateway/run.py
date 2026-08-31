@@ -30169,7 +30169,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                            extract_project, resolve_unique_project)
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
-        project = extract_project(message_text)
+        # Prefer the normalized request, but retain the raw event as a
+        # defensive fallback so Telegram tokenization cannot erase a binding.
+        project = extract_project(message_text) or extract_project(getattr(event, "text", ""))
         project_root = None
         project_name = project
         if project and (":" in project or "\\" in project or project.startswith("/")):
@@ -30204,7 +30206,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return "No active outcome."
             done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
             total = len(await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
-            reason = "\nReason: Project required" if outcome["status"] == "WAITING_FOR_USER" else ""
+            reason = ""
+            if outcome["status"] == "WAITING_FOR_USER":
+                reason = "\nReason: Project required"
+            elif outcome["status"] == "WAITING_FOR_APPROVAL":
+                reason = "\nReason: Destructive operation requires approval"
             return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}"
         if args.lower() == "cancel":
             if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):

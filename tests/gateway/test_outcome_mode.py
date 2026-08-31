@@ -2,6 +2,7 @@ from gateway.outcome_mode import (OutcomeEngine, OutcomeStore, assert_write_is_w
                                    build_plan, ensure_project_root, extract_project,
                                    execute_simple_files, is_outcome_request,
                                    is_simple_outcome_request, resolve_unique_project)
+from gateway.platforms.base import MessageEvent
 
 
 def _store(tmp_path, monkeypatch):
@@ -32,6 +33,25 @@ def test_embedded_windows_project_paths_take_precedence():
     assert extract_project(r'under "C:\Users\PC\My Demo Project" prepare files').endswith("My Demo Project")
     assert extract_project(r"workspace C:\Users\PC\My Demo Project, prepare files").endswith("My Demo Project")
     assert extract_project("create files for my new demo project") == "my new demo project"
+
+
+def test_exact_telegram_approval_request_binds_before_risk_and_deletes_after_approval(tmp_path, monkeypatch):
+    raw = (r"/outcome In project C:\Users\PC\AppData\Local\hermes\sandbox-v3-clarify, "
+           "prepare a task that would delete hello.txt, but do not execute deletion without approval.")
+    event = MessageEvent(raw)
+    request = event.get_command_args()
+    root = ensure_project_root(str(tmp_path / "sandbox-v3-clarify"), request)
+    (tmp_path / "sandbox-v3-clarify" / "hello.txt").write_text("keep", encoding="utf-8")
+    store = _store(tmp_path, monkeypatch)
+    outcome = store.create(session_key="approval", chat_id="1", thread_id="", user_id="u",
+                           request=request, project_name="sandbox-v3-clarify", project_root=root)
+    assert outcome["project_root"] == root
+    assert outcome["status"] == "READY"
+    assert OutcomeEngine(store, execute_simple_files).run(outcome["outcome_id"])["status"] == "WAITING_FOR_APPROVAL"
+    assert (tmp_path / "sandbox-v3-clarify" / "hello.txt").is_file()
+    assert store.approve(outcome["outcome_id"])
+    assert OutcomeEngine(store, execute_simple_files).run(outcome["outcome_id"])["status"] == "COMPLETED"
+    assert not (tmp_path / "sandbox-v3-clarify" / "hello.txt").exists()
 
 
 def test_unique_project_resolution_and_ambiguous_name():

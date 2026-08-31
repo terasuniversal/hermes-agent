@@ -127,7 +127,7 @@ def expected_artifacts(request: str) -> list[str]:
 def is_simple_outcome_request(request: str) -> bool:
     """Identify bounded artifact work that needs no model/tool loop."""
     value = (request or "").lower()
-    if not re.search(r"\b(create|make|prepare|write)\b", value):
+    if not re.search(r"\b(create|make|prepare|write|delete|remove)\b", value):
         return False
     if not expected_artifacts(request):
         return False
@@ -141,6 +141,13 @@ def execute_simple_files(task: dict[str, Any], outcome: dict[str, Any]) -> str:
         raise ValueError("simple artifact task has no project root")
     root_path = Path(root)
     root_path.mkdir(parents=True, exist_ok=True)
+    if task["ordinal"] == 1 and re.search(r"\b(delete|remove)\b", outcome.get("original_request", ""), re.I):
+        match = re.search(r"\b(?:delete|remove)\s+([A-Za-z0-9_.-]+)", outcome["original_request"], re.I)
+        if not match:
+            raise ValueError("delete request has no bounded relative filename")
+        target = assert_write_is_within_root(str(root_path / match.group(1)), root)
+        target.unlink(missing_ok=True)
+        return f"deleted {match.group(1)}"
     if task["ordinal"] == 1:
         files = {
             "README.md": "# Hermes Sandbox\n\nA small Hermes outcome project.\n",
@@ -190,6 +197,12 @@ def verify_artifacts(outcome: dict[str, Any]) -> list[str]:
     if not root or not Path(root).is_dir():
         raise FileNotFoundError(f"bound project root is missing: {root or '(none)'}")
     found = []
+    deleting = re.search(r"\b(?:delete|remove)\s+([A-Za-z0-9_.-]+)", outcome.get("original_request", ""), re.I)
+    if deleting:
+        target = assert_write_is_within_root(str(Path(root) / deleting.group(1)), root)
+        if target.exists():
+            raise FileExistsError(f"destructive artifact still exists: {deleting.group(1)}")
+        return [f"deleted {target}"]
     for relative in required:
         candidates = [relative, "README" if relative == "README.md" else relative]
         for item in candidates:
@@ -204,8 +217,9 @@ def verify_artifacts(outcome: dict[str, Any]) -> list[str]:
 
 def build_plan(goal: str) -> list[dict[str, Any]]:
     """Return a bounded plan; task objectives are operational summaries, not CoT."""
+    destructive = bool(re.search(r"\b(delete|remove|destroy|drop|overwrite)\b", goal or "", re.I))
     return [
-        {"title": "Inspect project and define scope", "objective": f"Inspect the bound project and define the smallest safe scope for: {goal}", "risk_level": "low"},
+        {"title": "Inspect project and define scope", "objective": f"Inspect the bound project and define the smallest safe scope for: {goal}", "risk_level": "high" if destructive else "low"},
         {"title": "Implement the requested outcome", "objective": f"Implement the approved scope for: {goal}", "dependencies": [0], "risk_level": "medium"},
         {"title": "Validate and summarize results", "objective": "Run focused validation and summarize important artifacts and remaining limitations", "dependencies": [1], "risk_level": "low"},
     ]
