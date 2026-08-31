@@ -36,6 +36,10 @@ def _connect() -> sqlite3.Connection:
         commit_sha TEXT, pr_number INTEGER, pr_url TEXT, checks_status TEXT,
         mergeability TEXT, approval_required INTEGER NOT NULL DEFAULT 1,
         error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(telegram_devops_outcomes)")}
+    for name, definition in (("implementation_started_at", "REAL"), ("implementation_finished_at", "REAL"), ("owned_paths", "TEXT NOT NULL DEFAULT '[]'")):
+        if name not in existing:
+            conn.execute(f"ALTER TABLE telegram_devops_outcomes ADD COLUMN {name} {definition}")
     return conn
 
 
@@ -69,6 +73,15 @@ def _dirty_paths(lines: Iterable[str]) -> tuple[str, ...]:
         # Porcelain rename entries have ``old -> new``; protect both names.
         paths.extend(part.strip() for part in value.split(" -> ") if part.strip())
     return tuple(paths)
+
+
+def _relative_safe_path(root: Path, relative: str) -> Path:
+    candidate = (root / relative).resolve(strict=False)
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError as exc:
+        raise PermissionError("path escapes bound repository") from exc
+    return candidate
 
 
 def normalize_repository_root(value: str) -> Path:
@@ -131,7 +144,7 @@ class DevOpsStore:
                   str(root), remote, base_branch, working_branch, request, "PLANNING", "[]", "[]", "[]",
                   None, None, None, "pending", "unknown", 1, None, _now(), _now())
         with _connect() as conn:
-            conn.execute("INSERT INTO telegram_devops_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
+            conn.execute("INSERT INTO telegram_devops_outcomes (outcome_id,session_key,chat_id,project_name,repository_root,remote,base_branch,working_branch,request,status,dirty_snapshot,validation_commands,validation_results,commit_sha,pr_number,pr_url,checks_status,mergeability,approval_required,error_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
         return self.get(record[0])  # type: ignore[return-value]
 
     def get(self, outcome_id: str) -> Optional[dict[str, Any]]:
@@ -140,7 +153,7 @@ class DevOpsStore:
             return dict(row) if row else None
 
     def update(self, outcome_id: str, status: str, **fields: Any) -> None:
-        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch"}
+        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch", "implementation_started_at", "implementation_finished_at", "owned_paths"}
         fields = {k: v for k, v in fields.items() if k in allowed}
         fields["status"], fields["updated_at"] = status, _now()
         with _connect() as conn:
@@ -191,6 +204,43 @@ class DevOpsEngine:
         self.store.update(outcome_id, "IMPLEMENTING")
         return branch
 
+    def implement(self, outcome_id: str, *, timeout_seconds: float = 30.0) -> tuple[str, ...]:
+        """Run the bounded V4 simple-file fast path and verify its ownership."""
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        if row["status"] != "IMPLEMENTING":
+            raise RuntimeError(f"implementation not allowed from {row['status']}")
+        root = Path(row["repository_root"]).resolve()
+        started = _now()
+        self.store.update(outcome_id, "IMPLEMENTING", implementation_started_at=started)
+        match = re.search(r"create\s+a\s+harmless\s+file\s+named\s+([^\s]+)\s+containing\s+[\"']([^\"']*)[\"']", row["request"], re.I)
+        if not match:
+            self.store.update(outcome_id, "BLOCKED", error_message="Implementation produced no scoped changes", implementation_finished_at=_now())
+            raise RuntimeError("Implementation produced no scoped changes")
+        target = _relative_safe_path(root, match.group(1))
+        relative = target.relative_to(root).as_posix()
+        baseline = set(json.loads(row["dirty_snapshot"] or "[]"))
+        if relative in baseline or target.exists():
+            self.store.update(outcome_id, "BLOCKED", error_message="Implementation target already contains unrelated or pre-existing content", implementation_finished_at=_now())
+            raise RuntimeError("implementation target is not outcome-owned")
+        if _now() - started > timeout_seconds:
+            self.store.update(outcome_id, "BLOCKED", error_message="Implementation timed out", implementation_finished_at=_now())
+            raise TimeoutError("Implementation timed out")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(match.group(2), encoding="utf-8")
+        changed = set(_dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
+        # A user/global ignore rule must not hide the explicitly requested
+        # outcome file. It is still safe because this is the single validated
+        # path, never a repository-wide add.
+        if target.exists() and relative not in baseline:
+            changed.add(relative)
+        if changed != {relative} or target.read_text(encoding="utf-8") != match.group(2):
+            self.store.update(outcome_id, "BLOCKED", error_message="Implementation produced no scoped changes", owned_paths=json.dumps(sorted(changed)), implementation_finished_at=_now())
+            raise RuntimeError("Implementation produced no scoped changes")
+        self.store.update(outcome_id, "VALIDATING", owned_paths=json.dumps([relative]), implementation_finished_at=_now())
+        return (relative,)
+
     def record_validation(self, outcome_id: str, commands: Iterable[str], results: Iterable[dict[str, Any]]) -> None:
         values = list(results)
         self.store.update(outcome_id, "VALIDATING", validation_commands=json.dumps(list(commands)), validation_results=json.dumps(values))
@@ -217,7 +267,9 @@ class DevOpsEngine:
                 selected.append(relative_path)
         if not selected:
             raise RuntimeError("no outcome-owned files to commit")
-        _git(root, "add", "--", *selected)
+        # -f applies only to the explicit outcome-owned paths; it does not
+        # weaken repository-wide ignore rules or permit broad staging.
+        _git(root, "add", "-f", "--", *selected)
         _git(root, "commit", "-m", message[:120])
         sha = _git(root, "rev-parse", "HEAD")
         self.store.update(outcome_id, "COMMITTING", commit_sha=sha)

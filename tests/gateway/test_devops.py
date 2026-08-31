@@ -1,3 +1,4 @@
+import json
 import pytest
 
 from gateway import devops
@@ -37,6 +38,39 @@ def test_preflight_binds_real_repo_and_reports_clean(tmp_path):
 
 def test_porcelain_dirty_paths_drop_status_prefixes():
     assert devops._dirty_paths([" M unrelated.txt", "?? new.txt"]) == ("unrelated.txt", "new.txt")
+
+
+def test_simple_implementation_writes_only_bound_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(devops, "get_hermes_home", lambda: tmp_path.parent / ".hermes-home")
+    devops._git(tmp_path, "init", "-b", "main")
+    devops._git(tmp_path, "config", "user.email", "test@example.invalid")
+    devops._git(tmp_path, "config", "user.name", "Hermes Test")
+    (tmp_path / "README.md").write_text("initial", encoding="utf-8")
+    devops._git(tmp_path, "add", "--", "README.md")
+    devops._git(tmp_path, "commit", "-m", "initial")
+    devops._git(tmp_path, "switch", "-c", "feat/test")
+    store = devops.DevOpsStore()
+    row = store.create(session_key="s", chat_id="1", project_name="sandbox", repository_root=str(tmp_path), remote="origin", base_branch="main", working_branch="feat/test", request='Create a harmless file named v4-test.txt containing "Hermes V4 DevOps PASS"')
+    store.update(row["outcome_id"], "IMPLEMENTING", dirty_snapshot="[]")
+    owned = devops.DevOpsEngine(store).implement(row["outcome_id"])
+    assert owned == ("v4-test.txt",)
+    assert (tmp_path / "v4-test.txt").read_text(encoding="utf-8") == "Hermes V4 DevOps PASS"
+    assert store.get(row["outcome_id"])["status"] == "VALIDATING"
+    store.update(row["outcome_id"], "COMMITTING", owned_paths=json.dumps(["v4-test.txt"]))
+    sha = devops.DevOpsEngine(store).commit_owned(row["outcome_id"], owned, "feat: add V4 sandbox test file")
+    assert len(sha) == 40
+    assert devops._git(tmp_path, "show", "--format=", "--name-only", "HEAD").strip() == "v4-test.txt"
+
+
+def test_implementation_without_scoped_change_blocks(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "status": "IMPLEMENTING", "repository_root": "C:/repo", "dirty_snapshot": "[]", "request": "do something unspecified"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    with pytest.raises(RuntimeError, match="no scoped changes"):
+        devops.DevOpsEngine(store).implement("x")
+    assert updates[-1][0][1] == "BLOCKED"
 
 
 def test_commit_owned_rejects_outside_root(monkeypatch, tmp_path):
