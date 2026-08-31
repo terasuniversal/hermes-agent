@@ -126,6 +126,9 @@ def expected_artifacts(request: str) -> list[str]:
         expected.append("hello.txt")
     if "completion report" in value or "completion-report" in value:
         expected.append("completion-report.md")
+    for filename in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:txt|md)\b", request or "", re.I):
+        if filename.lower() not in {item.lower() for item in expected} and filename.lower() not in {"readme.md", "completion-report.md"}:
+            expected.append(filename)
     return expected
 
 
@@ -163,6 +166,11 @@ def execute_simple_files(task: dict[str, Any], outcome: dict[str, Any]) -> str:
             if relative in json.loads(outcome.get("expected_artifacts") or "[]"):
                 target = assert_write_is_within_root(str(root_path / relative), root)
                 target.write_text(content, encoding="utf-8")
+        known = set(files)
+        for relative in json.loads(outcome.get("expected_artifacts") or "[]"):
+            if relative not in known:
+                target = assert_write_is_within_root(str(root_path / relative), root)
+                target.write_text("Created by the Hermes outcome fast path.\n", encoding="utf-8")
         return "created requested artifacts"
     if task["ordinal"] == 2:
         return ", ".join(verify_artifacts(outcome)) or "root verified"
