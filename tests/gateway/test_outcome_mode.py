@@ -195,3 +195,49 @@ def test_recoverable_task_failure_is_bounded_to_two_attempts(tmp_path, monkeypat
 
     assert OutcomeEngine(store, execute).run(outcome["outcome_id"])["status"] == "COMPLETED"
     assert attempts["n"] == 4
+
+
+def test_running_outcome_cancel_is_observed_without_resuming(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    outcome = _create(store)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def execute(*_):
+        entered.set()
+        release.wait(timeout=5)
+        return "late result"
+
+    worker = threading.Thread(target=lambda: OutcomeEngine(store, execute).run(outcome["outcome_id"]))
+    worker.start()
+    assert entered.wait(timeout=2)
+    assert store.cancel(outcome["outcome_id"])
+    release.set(); worker.join(timeout=5)
+    assert store.get(outcome["outcome_id"])["status"] == "CANCELLED"
+    assert OutcomeEngine(store, execute).run(outcome["outcome_id"])["status"] == "CANCELLED"
+    assert not worker.is_alive()
+
+
+def test_cancel_waiting_states_and_terminal_states_are_immutable(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    for state in ("WAITING_FOR_USER", "WAITING_FOR_APPROVAL"):
+        outcome = store.create(session_key=state, chat_id="1", thread_id="", user_id="u",
+                               request="create README", project_name=None)
+        store.set_status(outcome["outcome_id"], state)
+        assert store.cancel(outcome["outcome_id"])
+        assert store.get(outcome["outcome_id"])["status"] == "CANCELLED"
+    for state in ("COMPLETED", "FAILED", "CANCELLED"):
+        outcome = _create(store)
+        store.set_status(outcome["outcome_id"], state)
+        assert not store.cancel(outcome["outcome_id"])
+        assert store.get(outcome["outcome_id"])["status"] == state
+
+
+def test_double_cancel_and_restart_do_not_resume_cancelled_outcome(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    outcome = _create(store)
+    assert store.cancel(outcome["outcome_id"])
+    assert not store.cancel(outcome["outcome_id"])
+    store.recover()
+    assert store.get(outcome["outcome_id"])["status"] == "CANCELLED"
+import threading

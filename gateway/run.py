@@ -30214,7 +30214,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}"
         if args.lower() == "cancel":
             if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):
-                return "No active outcome."
+                return "No active outcome to cancel."
             return f"Cancelled outcome {outcome['outcome_id']}."
         if args.lower() in ("resume", "approve"):
             if not outcome:

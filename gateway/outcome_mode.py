@@ -324,13 +324,15 @@ class OutcomeStore:
                     return False
                 actual = "\n".join(f"- {item}" for item in verified)
                 final_summary = summary + (f"\nVerified artifacts:\n{actual}" if actual else "")
-                return conn.execute("UPDATE telegram_outcomes SET status='COMPLETED', completion_summary=?, verified_artifacts=?, completed_at=?, updated_at=? WHERE outcome_id=? AND status != 'COMPLETED'", (final_summary, json.dumps(verified), _now(), _now(), outcome_id)).rowcount == 1
+                return conn.execute("UPDATE telegram_outcomes SET status='COMPLETED', completion_summary=?, verified_artifacts=?, completed_at=?, updated_at=? WHERE outcome_id=? AND status IN ('READY','RUNNING')", (final_summary, json.dumps(verified), _now(), _now(), outcome_id)).rowcount == 1
         return False
 
     def fail(self, outcome_id: str, error: str) -> None:
         self.set_status(outcome_id, "FAILED", error_message=error)
 
     def cancel(self, outcome_id: str) -> bool:
+        # The state predicate is the immutability boundary: terminal outcomes
+        # can never be rewritten by a late or duplicated cancel command.
         with _LOCK, _connect() as conn:
             return conn.execute("UPDATE telegram_outcomes SET status='CANCELLED', updated_at=? WHERE outcome_id=? AND status IN ({})".format(",".join("?" * len(ACTIVE))), (_now(), outcome_id, *ACTIVE)).rowcount == 1
 
