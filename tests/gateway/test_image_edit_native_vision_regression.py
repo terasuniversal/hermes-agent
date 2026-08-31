@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import pytest
 
+from gateway.platforms.base import MessageEvent
 from tests.gateway.test_telegram_topic_mode import _make_event, _make_runner
 
 
@@ -87,6 +88,7 @@ class TestNativeVisionImageEditRouting:
     ):
         runner = _make_runner()
         image_path = str(tmp_path / "source.png")
+        (tmp_path / "source.png").write_bytes(b"png")
         event = _make_event_with_attachment(
             LIVE_IMAGE_EDIT_CAPTION, thread_id="5", image_path=image_path,
         )

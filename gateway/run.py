@@ -20391,6 +20391,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             brand_context=brand_context,
         )
 
+        # Telegram media URLs are normally local downloaded artifacts, but a
+        # provider may also receive a remote URL.  Refuse a missing local
+        # source after creating the durable task so the failure remains
+        # traceable and never falls through to a text-model turn.
+        if operation == "edit" and source_image_path:
+            is_remote_source = source_image_path.startswith(("http://", "https://"))
+            if not is_remote_source and not os.path.isfile(source_image_path):
+                error_text = "The attached source image is unavailable. Please upload it again."
+                registry.mark_failed(route.task_id, error_message=error_text)
+                adapter = self._adapter_for_source(source)
+                send_fn = getattr(adapter, "send", None)
+                if callable(send_fn):
+                    await send_fn(
+                        str(source.chat_id or ""),
+                        f"❌ Image task failed.\nTask: `{route.task_id}`\nReason: {error_text}",
+                        metadata={"thread_id": str(getattr(source, "thread_id", None) or "") or None},
+                    )
+                return True
+
         claimed = registry.claim_execution(route.task_id)
         if claimed is None:
             # Duplicate delivery/dedupe hit an already-claimed task — do not
@@ -20457,6 +20476,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         registry.mark_ready(
             route.task_id, result_image_path=str(image_ref), provider=result_provider,
         )
+        try:
+            from gateway.image_task_persistence import claim_delivery
+
+            if not claim_delivery(route.task_id):
+                logger.info(
+                    "image_task_router: delivery already claimed or completed for %s",
+                    route.task_id,
+                )
+                return
+        except Exception:
+            logger.error(
+                "image_task_router: delivery claim failed for %s",
+                route.task_id, exc_info=True,
+            )
+            return
         caption = f"✅ IMAGE READY\nTask: `{route.task_id}`"
         delivery_chat_id = str(source.chat_id or "")
         delivery_thread_id = str(getattr(source, "thread_id", None) or "")
@@ -20512,6 +20546,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     metadata=thread_meta,
                 )
                 _persist_delivery(send_result)
+            else:
+                from gateway.image_task_persistence import mark_delivery_failed
+
+                mark_delivery_failed(
+                    route.task_id, error_message="Telegram image delivery is unavailable."
+                )
         except Exception as _send_exc:
             logger.error(
                 "image_task_router: failed to deliver result for %s",

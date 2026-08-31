@@ -47,6 +47,7 @@ _DB_LOCK = threading.Lock()
 
 TERMINAL_STATUSES = frozenset({"ready", "failed", "cancelled"})
 RECOVERY_REQUIRED = "recovery_required"
+MAX_DELIVERY_ATTEMPTS = 1
 
 
 def _db_path():
@@ -98,6 +99,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             task_type TEXT NOT NULL DEFAULT 'IMAGE',
             provider TEXT,
             delivery_status TEXT,
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
             telegram_message_id TEXT,
             delivered_at REAL,
             delivery_error TEXT
@@ -114,6 +116,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "ALTER TABLE telegram_image_tasks ADD COLUMN telegram_message_id TEXT",
         "ALTER TABLE telegram_image_tasks ADD COLUMN delivered_at REAL",
         "ALTER TABLE telegram_image_tasks ADD COLUMN delivery_error TEXT",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0",
     ):
         try:
             conn.execute(_ddl)
@@ -427,6 +430,34 @@ def mark_delivered(
             return cur.rowcount == 1
     except Exception:
         logger.error("image_task_persistence: mark_delivered failed for %s", task_id, exc_info=True)
+        return False
+
+
+def claim_delivery(task_id: str) -> bool:
+    """Atomically reserve the one automatic Telegram delivery attempt.
+
+    A provider result is an external artifact and Telegram sends are not
+    safely retryable after an ambiguous transport failure.  Therefore the
+    automatic retry budget is deliberately bounded to one attempt: a second
+    worker or restart can never send the same image again accidentally.
+    Explicit future retry UX can reset this lease deliberately.
+    """
+    now = time.time()
+    try:
+        with _DB_LOCK, _transaction() as conn:
+            cur = conn.execute(
+                """UPDATE telegram_image_tasks
+                   SET delivery_status='sending',
+                       delivery_attempts=COALESCE(delivery_attempts, 0) + 1,
+                       updated_at=?
+                   WHERE task_id=? AND status='ready'
+                     AND COALESCE(delivery_status, '') NOT IN ('sending', 'delivered')
+                     AND COALESCE(delivery_attempts, 0) < ?""",
+                (now, task_id, MAX_DELIVERY_ATTEMPTS),
+            )
+            return cur.rowcount == 1
+    except Exception:
+        logger.error("image_task_persistence: claim_delivery failed for %s", task_id, exc_info=True)
         return False
 
 
