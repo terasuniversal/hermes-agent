@@ -108,10 +108,29 @@ def test_simple_implementation_writes_only_bound_file(tmp_path, monkeypatch):
     assert owned == ("v4-test.txt",)
     assert (tmp_path / "v4-test.txt").read_text(encoding="utf-8") == "Hermes V4 DevOps PASS"
     assert store.get(row["outcome_id"])["status"] == "VALIDATING"
+    assert devops.DevOpsEngine(store).validate_artifact_change(row["outcome_id"]) == ("v4-test.txt",)
+    assert store.get(row["outcome_id"])["status"] == "COMMITTING"
     store.update(row["outcome_id"], "COMMITTING", owned_paths=json.dumps(["v4-test.txt"]))
     sha = devops.DevOpsEngine(store).commit_owned(row["outcome_id"], owned, "feat: add V4 sandbox test file")
     assert len(sha) == 40
     assert devops._git(tmp_path, "show", "--format=", "--name-only", "HEAD").strip() == "v4-test.txt"
+
+
+def test_artifact_validation_failure_blocks_without_commit(tmp_path, monkeypatch):
+    monkeypatch.setattr(devops, "get_hermes_home", lambda: tmp_path.parent / ".hermes-home")
+    devops._git(tmp_path, "init", "-b", "main")
+    devops._git(tmp_path, "config", "user.email", "test@example.invalid")
+    devops._git(tmp_path, "config", "user.name", "Hermes Test")
+    (tmp_path / "README.md").write_text("initial", encoding="utf-8")
+    devops._git(tmp_path, "add", "--", "README.md")
+    devops._git(tmp_path, "commit", "-m", "initial")
+    store = devops.DevOpsStore()
+    row = store.create(session_key="s", chat_id="1", project_name="sandbox", repository_root=str(tmp_path), remote="origin", base_branch="main", working_branch="feat/test", request='Create a harmless file named v4-test.txt containing "expected"')
+    store.update(row["outcome_id"], "VALIDATING", dirty_snapshot="[]", owned_paths=json.dumps(["v4-test.txt"]))
+    (tmp_path / "v4-test.txt").write_text("wrong", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="required validation failed"):
+        devops.DevOpsEngine(store).validate_artifact_change(row["outcome_id"])
+    assert store.get(row["outcome_id"])["status"] == "BLOCKED"
 
 
 def test_implementation_without_scoped_change_blocks(monkeypatch):

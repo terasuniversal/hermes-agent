@@ -30279,10 +30279,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await asyncio.to_thread(engine.bind_and_preflight, outcome["outcome_id"])
             await asyncio.to_thread(engine.create_or_resume_branch, outcome["outcome_id"])
             await asyncio.to_thread(engine.implement, outcome["outcome_id"])
+            await asyncio.to_thread(engine.validate_artifact_change, outcome["outcome_id"])
             return (f"DevOps outcome {outcome['outcome_id']} ready.\n"
                     f"Project: {Path(binding['repo']).name}\n"
                     f"Branch: {binding['branch']}\n"
-                    "Implementation: VALIDATING\nNext: commit, push, and open PR are explicit workflow steps.")
+                    "Implementation: PASS\nValidation: PASS\nNext: commit, push, and open PR are explicit workflow steps.")
         except (ValueError, RuntimeError) as exc:
             return f"DevOps blocked: {str(exc)[:300]}"
 

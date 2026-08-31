@@ -316,6 +316,39 @@ class DevOpsEngine:
         if not values or any(not bool(item.get("passed")) for item in values):
             self.store.update(outcome_id, "BLOCKED", error_message="Required validation failed")
             raise RuntimeError("required validation failed")
+        self.store.update(outcome_id, "COMMITTING", error_message=None)
+
+    def validate_artifact_change(self, outcome_id: str, *, timeout_seconds: float = 10.0) -> tuple[str, ...]:
+        """Validate the bounded simple-file change without running project tests."""
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        if row["status"] != "VALIDATING":
+            raise RuntimeError(f"validation not allowed from {row['status']}")
+        started = _now()
+        root = Path(row["repository_root"]).resolve()
+        owned = tuple(json.loads(row.get("owned_paths") or "[]"))
+        baseline = set(json.loads(row.get("dirty_snapshot") or "[]"))
+        match = re.search(r"create\s+a\s+harmless\s+file\s+named\s+([^\s]+)\s+containing\s+[\"']([^\"']*)[\"']", row["request"], re.I)
+        expected = match.group(2) if match else None
+        results = []
+        for relative in owned:
+            candidate = _relative_safe_path(root, relative)
+            passed = candidate.is_file() and (expected is None or candidate.read_text(encoding="utf-8") == expected)
+            results.append({"name": f"artifact:{relative}", "passed": passed})
+        current = set(_dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
+        # Explicitly include an ignored owned file, while rejecting every
+        # visible change outside the durable ownership envelope.
+        current.update(relative for relative in owned if _relative_safe_path(root, relative).exists())
+        results.append({"name": "scoped-worktree", "passed": current == set(owned)})
+        if _now() - started > timeout_seconds:
+            results.append({"name": "validation-timeout", "passed": False})
+        self.record_validation(
+            outcome_id,
+            ["artifact existence/content", "scoped git status"],
+            results,
+        )
+        return owned
 
     def commit_owned(self, outcome_id: str, paths: Iterable[str], message: str) -> str:
         row = self.store.get(outcome_id)
