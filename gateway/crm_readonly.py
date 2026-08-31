@@ -118,8 +118,8 @@ class CRMReadOnly:
         return "V6.0 CRM mode is read-only. Create an Outcome/DevOps task for implementation."
 
 
-def format_report(report: dict[str, Any]) -> str:
-    lines = [f"CRM TERAS\nOverall: {report['overall']}"]
+def format_report(report: dict[str, Any], title: str = "CRM TERAS") -> str:
+    lines = [f"{title}\nOverall: {report['overall']}"]
     for item in report["modules"]:
         lines.append(f"{item['module']}: {item['status']} (Risk {item['risk']})")
     lines.append(f"Source: {report.get('source_commit') or 'not a Git repository'}\nScan avoided: {report['metrics']['full_repo_scan_avoided']}\nTargeted files: {report['metrics']['targeted_files']}")

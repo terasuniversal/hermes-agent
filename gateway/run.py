@@ -30304,7 +30304,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 report = await asyncio.to_thread(crm.audit, project["project_id"], args[6:].strip())
             except (FileNotFoundError, LookupError) as exc:
                 return f"CRM blocked: {exc}"
-            return format_report(report)
+            return format_report(report, title=f"{args[6:].strip()} audit")
         return "Usage: /crm [status|modules|blockers|roadmap|audit <module>]"
 
     async def _handle_outcome_command(self, event):

@@ -37,6 +37,19 @@ def test_status_and_targeted_module_audit_are_read_only(home):
     assert sorted(p.name for p in root.iterdir()) == before
 
 
+def test_module_audit_report_is_scoped(home):
+    root = home / "crm"
+    root.mkdir()
+    (root / "sales_leads.py").write_text("# read only fixture", encoding="utf-8")
+    project = CRMReadOnly().register("TERAS CRM", str(root))
+    report = CRMReadOnly().audit(project["project_id"], "Sales")
+    from gateway.crm_readonly import format_report
+
+    rendered = format_report(report, title="Sales audit")
+    assert rendered.startswith("Sales audit\nOverall: HEALTHY")
+    assert "CRM TERAS\nOverall: HEALTHY" not in rendered
+
+
 def test_missing_root_fails_closed_without_fallback(home):
     project = ProjectMemoryStore().create("TERAS CRM", str(home / "missing"), project_type="crm")
     with pytest.raises(FileNotFoundError):
