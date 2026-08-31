@@ -123,6 +123,50 @@ def test_porcelain_dirty_paths_drop_status_prefixes():
     assert devops._dirty_paths([" M unrelated.txt", "?? new.txt"]) == ("unrelated.txt", "new.txt")
 
 
+def test_exact_windows_porcelain_path_matches_owned_path(tmp_path):
+    assert devops._dirty_paths(["?? v4-test.txt\r\n"]) == ("v4-test.txt",)
+    assert devops._canonical_repo_path(tmp_path, "v4-test.txt") == "v4-test.txt"
+    assert devops._canonical_repo_path(tmp_path, str(tmp_path / "v4-test.txt")) == "v4-test.txt"
+    assert devops._canonical_repo_path(tmp_path, "v4\\test.txt") == "v4/test.txt"
+
+
+@pytest.mark.parametrize("porcelain", ["?? v4-test.txt", " M v4-test.txt", "M  v4-test.txt", "A  v4-test.txt"])
+def test_supported_porcelain_states_are_normalized_for_ownership(tmp_path, porcelain):
+    path = tmp_path / "v4-test.txt"
+    assert devops._canonical_path_set(tmp_path, devops._dirty_paths([porcelain])) == {"v4-test.txt"}
+    assert devops._canonical_path_set(tmp_path, [str(path)]) == {"v4-test.txt"}
+
+
+def test_false_positive_block_recovers_only_with_owned_dirty_path(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": "BLOCKED", "repository_root": "C:/repo", "remote": "origin",
+        "dirty_snapshot": '["v4-test.txt"]', "owned_paths": '["v4-test.txt"]',
+        "error_message": "Unrelated dirty worktree changes require review",
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *args, **kwargs: devops.Preflight("C:/repo", "main", "url", ("v4-test.txt",)))
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert updates[-1][0][1] == "VALIDATING"
+
+
+def test_arbitrary_blocked_outcome_does_not_reopen(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": "BLOCKED", "repository_root": "C:/repo", "remote": "origin",
+        "dirty_snapshot": "[]", "owned_paths": '["v4-test.txt"]', "error_message": "auth unavailable",
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *args, **kwargs: devops.Preflight("C:/repo", "main", "url", ("v4-test.txt",)))
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    with pytest.raises(RuntimeError, match="unrelated"):
+        devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert updates[-1][0][1] == "BLOCKED"
+
+
 def test_simple_implementation_writes_only_bound_file(tmp_path, monkeypatch):
     monkeypatch.setattr(devops, "get_hermes_home", lambda: tmp_path.parent / ".hermes-home")
     devops._git(tmp_path, "init", "-b", "main")

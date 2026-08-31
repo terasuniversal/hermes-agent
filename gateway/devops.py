@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -88,6 +89,26 @@ def _dirty_paths(lines: Iterable[str]) -> tuple[str, ...]:
         # Porcelain rename entries have ``old -> new``; protect both names.
         paths.extend(part.strip() for part in value.split(" -> ") if part.strip())
     return tuple(paths)
+
+
+def _canonical_repo_path(root: Path, value: str) -> str:
+    """Return a repository-relative path used for ownership comparisons."""
+    text = str(value or "").strip().strip('"').replace("\\", "/")
+    if not text:
+        raise ValueError("empty repository path")
+    candidate = Path(text)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        relative = candidate.resolve(strict=False).relative_to(root.resolve())
+    except ValueError as exc:
+        raise PermissionError("path escapes bound repository") from exc
+    normalized = relative.as_posix()
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _canonical_path_set(root: Path, values: Iterable[str]) -> set[str]:
+    return {_canonical_repo_path(root, value) for value in values}
 
 
 def _request_identity(value: str) -> str:
@@ -239,19 +260,31 @@ class DevOpsEngine:
         if not row:
             raise ValueError("unknown DevOps outcome")
         result = preflight(row["repository_root"], remote=row["remote"])
-        baseline = set(json.loads(row.get("dirty_snapshot") or "[]"))
-        owned = set(json.loads(row.get("owned_paths") or "[]"))
-        dirty = set(result.dirty_files)
+        root = Path(row["repository_root"]).resolve()
+        baseline = _canonical_path_set(root, json.loads(row.get("dirty_snapshot") or "[]"))
+        owned = _canonical_path_set(root, json.loads(row.get("owned_paths") or "[]"))
+        dirty = _canonical_path_set(root, result.dirty_files)
         # Once implementation has begun, its explicitly persisted paths are
         # expected dirty work, not unrelated user changes.  Keep the original
         # baseline immutable so a restart cannot convert owned output into a
         # new baseline and hide a later unrelated edit.
         resumable = {"IMPLEMENTING", "VALIDATING", "COMMITTING"}
-        if row.get("status") in resumable:
+        recovery_block = (
+            row.get("status") == "BLOCKED"
+            and row.get("error_message") == "Unrelated dirty worktree changes require review"
+            and bool(owned)
+        )
+        if row.get("status") in resumable or recovery_block:
             unrelated = dirty - baseline - owned
             if unrelated:
                 self.store.update(outcome_id, "BLOCKED", error_message="Unrelated dirty worktree changes require review")
                 raise RuntimeError("repository has unrelated dirty changes")
+            if recovery_block:
+                self.store.update(
+                    outcome_id,
+                    "VALIDATING",
+                    error_message="Recovered ownership-review block; validation resumed",
+                )
             return result
         # Refresh the snapshot without regressing a resumable workflow.  A
         # restarted/retried command may select an IMPLEMENTING or later row;
@@ -303,8 +336,9 @@ class DevOpsEngine:
             raise RuntimeError("Implementation produced no scoped changes")
         target = _relative_safe_path(root, match.group(1))
         relative = target.relative_to(root).as_posix()
-        baseline = set(json.loads(row["dirty_snapshot"] or "[]"))
-        if relative in baseline or target.exists():
+        baseline = _canonical_path_set(root, json.loads(row["dirty_snapshot"] or "[]"))
+        relative_key = _canonical_repo_path(root, relative)
+        if relative_key in baseline or target.exists():
             self.store.update(outcome_id, "BLOCKED", error_message="Implementation target already contains unrelated or pre-existing content", implementation_finished_at=_now())
             raise RuntimeError("implementation target is not outcome-owned")
         if _now() - started > timeout_seconds:
@@ -312,16 +346,16 @@ class DevOpsEngine:
             raise TimeoutError("Implementation timed out")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(match.group(2), encoding="utf-8")
-        changed = set(_dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
+        changed = _canonical_path_set(root, _dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
         # A user/global ignore rule must not hide the explicitly requested
         # outcome file. It is still safe because this is the single validated
         # path, never a repository-wide add.
-        if target.exists() and relative not in baseline:
-            changed.add(relative)
-        if changed != {relative} or target.read_text(encoding="utf-8") != match.group(2):
+        if target.exists() and relative_key not in baseline:
+            changed.add(relative_key)
+        if changed != {relative_key} or target.read_text(encoding="utf-8") != match.group(2):
             self.store.update(outcome_id, "BLOCKED", error_message="Implementation produced no scoped changes", owned_paths=json.dumps(sorted(changed)), implementation_finished_at=_now())
             raise RuntimeError("Implementation produced no scoped changes")
-        self.store.update(outcome_id, "VALIDATING", owned_paths=json.dumps([relative]), implementation_finished_at=_now())
+        self.store.update(outcome_id, "VALIDATING", owned_paths=json.dumps([relative_key]), implementation_finished_at=_now())
         return (relative,)
 
     def record_validation(self, outcome_id: str, commands: Iterable[str], results: Iterable[dict[str, Any]]) -> None:
@@ -342,7 +376,8 @@ class DevOpsEngine:
         started = _now()
         root = Path(row["repository_root"]).resolve()
         owned = tuple(json.loads(row.get("owned_paths") or "[]"))
-        baseline = set(json.loads(row.get("dirty_snapshot") or "[]"))
+        owned_keys = _canonical_path_set(root, owned)
+        baseline = _canonical_path_set(root, json.loads(row.get("dirty_snapshot") or "[]"))
         match = re.search(r"create\s+a\s+harmless\s+file\s+named\s+([^\s]+)\s+containing\s+[\"']([^\"']*)[\"']", row["request"], re.I)
         expected = match.group(2) if match else None
         results = []
@@ -350,11 +385,11 @@ class DevOpsEngine:
             candidate = _relative_safe_path(root, relative)
             passed = candidate.is_file() and (expected is None or candidate.read_text(encoding="utf-8") == expected)
             results.append({"name": f"artifact:{relative}", "passed": passed})
-        current = set(_dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
+        current = _canonical_path_set(root, _dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines())) - baseline
         # Explicitly include an ignored owned file, while rejecting every
         # visible change outside the durable ownership envelope.
-        current.update(relative for relative in owned if _relative_safe_path(root, relative).exists())
-        results.append({"name": "scoped-worktree", "passed": current == set(owned)})
+        current.update(_canonical_repo_path(root, relative) for relative in owned if _relative_safe_path(root, relative).exists())
+        results.append({"name": "scoped-worktree", "passed": current == owned_keys})
         if _now() - started > timeout_seconds:
             results.append({"name": "validation-timeout", "passed": False})
         self.record_validation(
@@ -369,7 +404,7 @@ class DevOpsEngine:
         if not row:
             raise ValueError("unknown DevOps outcome")
         root = Path(row["repository_root"])
-        dirty_before = set(json.loads(row["dirty_snapshot"] or "[]"))
+        dirty_before = _canonical_path_set(root, json.loads(row["dirty_snapshot"] or "[]"))
         selected = []
         for relative in paths:
             candidate = (root / relative).resolve(strict=False)
@@ -377,7 +412,8 @@ class DevOpsEngine:
                 relative_path = candidate.relative_to(root).as_posix()
             except ValueError as exc:
                 raise PermissionError("commit path is outside bound repository") from exc
-            if relative_path in dirty_before:
+            relative_key = _canonical_repo_path(root, relative_path)
+            if relative_key in dirty_before:
                 raise RuntimeError("refusing to include pre-existing unrelated change")
             if candidate.exists():
                 selected.append(relative_path)
