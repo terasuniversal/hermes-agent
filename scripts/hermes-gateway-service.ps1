@@ -21,10 +21,35 @@ $serviceDir = Split-Path -Parent $ServiceRoot
 $approvalPath = Join-Path $serviceDir 'approved-runtime.json'
 $historyDir = Join-Path $serviceDir 'revisions'
 
+function Quote-NativeArgument([string]$Value) {
+    # All arguments passed here are paths or Git values without trailing
+    # backslashes. Escape embedded quotes, but preserve ordinary Windows path
+    # separators; doubling every backslash corrupts drive paths.
+    return '"' + $Value.Replace('"', '\"') + '"'
+}
+
 function Invoke-Git([string]$Root, [string[]]$Arguments) {
-    $output = & git -C $Root @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "git -C '$Root' $($Arguments -join ' ') failed: $output" }
-    return (($output | Out-String).Trim())
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $argv = @()
+    if (-not [string]::IsNullOrWhiteSpace($Root)) { $argv += @('-C', $Root) }
+    $argv += $Arguments
+    $psi.Arguments = (($argv | ForEach-Object { Quote-NativeArgument ([string]$_) }) -join ' ')
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) { throw 'Unable to start git' }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) {
+        $detail = (($stderr, $stdout | Where-Object { $_ }) -join ' ').Trim()
+        throw "git $($Arguments -join ' ') failed: $detail"
+    }
+    return $stdout.Trim()
 }
 
 function Read-Approval {
@@ -51,12 +76,11 @@ function Test-ServiceCheckout {
     [pscustomobject]@{ Checkout = (Resolve-Path $ServiceRoot).Path; Branch = $branch; Commit = $commit; Dirty = $false; Python = (Resolve-Path $python).Path }
 }
 
-function Write-Approval([string]$Branch, [string]$Commit) {
-    New-Item -ItemType Directory -Force -Path $serviceDir | Out-Null
-    $payload = [ordered]@{ checkout = (Resolve-Path $ServiceRoot).Path; branch = $Branch; commit = $Commit.ToLowerInvariant(); approved_at = [DateTime]::UtcNow.ToString('o') }
-    $tmp = "$approvalPath.tmp"
+function Write-Approval([string]$Path, [string]$Checkout, [string]$Branch, [string]$Commit) {
+    $payload = [ordered]@{ checkout = $Checkout; branch = $Branch; commit = $Commit.ToLowerInvariant(); approved_at = [DateTime]::UtcNow.ToString('o') }
+    $tmp = "$Path.tmp"
     $payload | ConvertTo-Json | Set-Content -LiteralPath $tmp -Encoding UTF8
-    Move-Item -LiteralPath $tmp -Destination $approvalPath -Force
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
 }
 
 function Update-ServiceCheckout {
@@ -69,23 +93,47 @@ function Update-ServiceCheckout {
     if ($sourceDirty) { throw "Source checkout is dirty: $sourceDirty" }
     $sourceCommit = Invoke-Git $SourceCheckout @('rev-parse', $ApprovedCommit)
     if ($sourceCommit.ToLowerInvariant() -ne $ApprovedCommit.ToLowerInvariant()) { throw "Source does not contain approved commit $ApprovedCommit" }
-    if ($Action -eq 'provision' -and -not (Test-Path -LiteralPath $ServiceRoot)) {
-        New-Item -ItemType Directory -Force -Path $serviceDir | Out-Null
-        & git clone --no-checkout $SourceCheckout $ServiceRoot
-        if ($LASTEXITCODE -ne 0) { throw 'Unable to clone service checkout' }
+    if (Test-Path -LiteralPath $ServiceRoot) {
+        $existingDirty = Invoke-Git $ServiceRoot @('status', '--porcelain', '--untracked-files=all')
+        if ($existingDirty) { throw "Service checkout is dirty: $existingDirty" }
+        if ($Action -eq 'provision') { throw "Service checkout already exists; refusing to replace it" }
     }
-    if (-not (Test-Path -LiteralPath $ServiceRoot)) { throw "Service checkout is missing: $ServiceRoot" }
-    $existingDirty = Invoke-Git $ServiceRoot @('status', '--porcelain', '--untracked-files=all')
-    if ($existingDirty) { throw "Service checkout is dirty: $existingDirty" }
-    if (Test-Path -LiteralPath $approvalPath) {
-        New-Item -ItemType Directory -Force -Path $historyDir | Out-Null
-        Copy-Item -LiteralPath $approvalPath -Destination (Join-Path $historyDir ((Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ') + '.json'))
+    $stagingRoot = Join-Path $serviceDir ('.repo-provisioning-' + [guid]::NewGuid().ToString('N'))
+    $stagingRepo = Join-Path $stagingRoot 'repo'
+    $stagingApproval = Join-Path $stagingRoot 'approved-runtime.json'
+    $backupRepo = $null
+    $backupApproval = Join-Path $stagingRoot 'previous-approved-runtime.json'
+    try {
+        New-Item -ItemType Directory -Force -Path $stagingRoot | Out-Null
+        Invoke-Git '' @('clone', '--no-checkout', $SourceCheckout, $stagingRepo) | Out-Null
+        Invoke-Git $stagingRepo @('checkout', '--force', $ApprovedBranch) | Out-Null
+        Invoke-Git $stagingRepo @('reset', '--hard', $ApprovedCommit) | Out-Null
+        $stageBranch = Invoke-Git $stagingRepo @('branch', '--show-current')
+        $stageCommit = Invoke-Git $stagingRepo @('rev-parse', 'HEAD')
+        $stageDirty = Invoke-Git $stagingRepo @('status', '--porcelain', '--untracked-files=all')
+        $stagePython = Join-Path $stagingRepo '.venv\Scripts\python.exe'
+        if (-not (Test-Path -LiteralPath $stagePython)) { $stagePython = Join-Path $stagingRepo 'venv\Scripts\python.exe' }
+        if ($stageBranch -ne $ApprovedBranch -or $stageCommit.ToLowerInvariant() -ne $ApprovedCommit.ToLowerInvariant() -or $stageDirty) { throw 'staged service checkout failed branch/commit/clean validation' }
+        if (-not (Test-Path -LiteralPath $stagePython)) { throw 'staged service checkout has no Windows Python environment' }
+        Write-Approval $stagingApproval $stagingRepo $ApprovedBranch $ApprovedCommit
+        if (Test-Path -LiteralPath $ServiceRoot) {
+            $backupRepo = "$ServiceRoot.backup-$([guid]::NewGuid().ToString('N'))"
+            if (Test-Path -LiteralPath $approvalPath) { Copy-Item -LiteralPath $approvalPath -Destination $backupApproval }
+            Move-Item -LiteralPath $ServiceRoot -Destination $backupRepo
+        }
+        Move-Item -LiteralPath $stagingRepo -Destination $ServiceRoot
+        Move-Item -LiteralPath $stagingApproval -Destination $approvalPath -Force
+        if ($backupRepo) { Remove-Item -LiteralPath $backupRepo -Recurse -Force }
+        Test-ServiceCheckout | Format-List
+    } catch {
+        if (Test-Path -LiteralPath $approvalPath) { Remove-Item -LiteralPath $approvalPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $ServiceRoot) { Remove-Item -LiteralPath $ServiceRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        if ($backupRepo -and (Test-Path -LiteralPath $backupRepo)) { Move-Item -LiteralPath $backupRepo -Destination $ServiceRoot }
+        if (Test-Path -LiteralPath $backupApproval) { Move-Item -LiteralPath $backupApproval -Destination $approvalPath -Force }
+        throw
+    } finally {
+        if (Test-Path -LiteralPath $stagingRoot) { Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    Invoke-Git $ServiceRoot @('fetch', '--all', '--prune') | Out-Null
-    Invoke-Git $ServiceRoot @('checkout', '--force', $ApprovedBranch) | Out-Null
-    Invoke-Git $ServiceRoot @('reset', '--hard', $ApprovedCommit) | Out-Null
-    Write-Approval $ApprovedBranch $ApprovedCommit
-    Test-ServiceCheckout | Format-List
 }
 
 switch ($Action) {
