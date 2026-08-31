@@ -239,6 +239,20 @@ class DevOpsEngine:
         if not row:
             raise ValueError("unknown DevOps outcome")
         result = preflight(row["repository_root"], remote=row["remote"])
+        baseline = set(json.loads(row.get("dirty_snapshot") or "[]"))
+        owned = set(json.loads(row.get("owned_paths") or "[]"))
+        dirty = set(result.dirty_files)
+        # Once implementation has begun, its explicitly persisted paths are
+        # expected dirty work, not unrelated user changes.  Keep the original
+        # baseline immutable so a restart cannot convert owned output into a
+        # new baseline and hide a later unrelated edit.
+        resumable = {"IMPLEMENTING", "VALIDATING", "COMMITTING"}
+        if row.get("status") in resumable:
+            unrelated = dirty - baseline - owned
+            if unrelated:
+                self.store.update(outcome_id, "BLOCKED", error_message="Unrelated dirty worktree changes require review")
+                raise RuntimeError("repository has unrelated dirty changes")
+            return result
         # Refresh the snapshot without regressing a resumable workflow.  A
         # restarted/retried command may select an IMPLEMENTING or later row;
         # preflight is observational and must not send it back to PLANNING.

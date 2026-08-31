@@ -63,7 +63,38 @@ def test_preflight_does_not_regress_implementing_row(monkeypatch):
     updates = []
     monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
     devops.DevOpsEngine(store).bind_and_preflight("x")
-    assert updates[-1][0][1] == "IMPLEMENTING"
+    assert updates == []
+
+
+@pytest.mark.parametrize("status", ["IMPLEMENTING", "VALIDATING", "COMMITTING"])
+def test_resume_allows_only_persisted_owned_dirty_paths(monkeypatch, status):
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": status, "repository_root": "C:/repo",
+        "remote": "origin", "dirty_snapshot": "[]", "owned_paths": '["v4-test.txt"]',
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *args, **kwargs: devops.Preflight("C:/repo", "main", "url", ("v4-test.txt",)))
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    result = devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert result.dirty_files == ("v4-test.txt",)
+    assert updates == []
+
+
+def test_resume_owned_plus_unrelated_dirty_path_blocks(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": "VALIDATING", "repository_root": "C:/repo",
+        "remote": "origin", "dirty_snapshot": "[]", "owned_paths": '["v4-test.txt"]',
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *args, **kwargs: devops.Preflight("C:/repo", "main", "url", ("v4-test.txt", "unrelated.txt")))
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    with pytest.raises(RuntimeError, match="unrelated"):
+        devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert updates[-1][0][1] == "BLOCKED"
 
 
 def test_existing_owned_branch_resumes_planning_as_implementing(monkeypatch):
