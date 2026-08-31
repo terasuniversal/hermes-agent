@@ -55,6 +55,28 @@ def test_resumable_selection_excludes_terminal_rows():
     assert devops._select_resumable(rows) is None
 
 
+def test_preflight_does_not_regress_implementing_row(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "status": "IMPLEMENTING", "repository_root": "C:/repo", "remote": "origin"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *args, **kwargs: devops.Preflight("C:/repo", "main", "url", ()))
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert updates[-1][0][1] == "IMPLEMENTING"
+
+
+def test_existing_owned_branch_resumes_planning_as_implementing(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "status": "PLANNING", "repository_root": "C:/repo", "working_branch": "feat/x", "base_branch": "main"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "_git", lambda *args, **kwargs: "feat/x" if args[-1] == "--show-current" else "")
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    assert devops.DevOpsEngine(store).create_or_resume_branch("x") == "feat/x"
+    assert updates[-1][0][1] == "IMPLEMENTING"
+
+
 def test_preflight_binds_real_repo_and_reports_clean(tmp_path):
     devops._git(tmp_path, "init")
     devops._git(tmp_path, "config", "user.email", "test@example.invalid")

@@ -239,7 +239,10 @@ class DevOpsEngine:
         if not row:
             raise ValueError("unknown DevOps outcome")
         result = preflight(row["repository_root"], remote=row["remote"])
-        self.store.update(outcome_id, "PLANNING", dirty_snapshot=json.dumps(list(result.dirty_files)))
+        # Refresh the snapshot without regressing a resumable workflow.  A
+        # restarted/retried command may select an IMPLEMENTING or later row;
+        # preflight is observational and must not send it back to PLANNING.
+        self.store.update(outcome_id, row.get("status", "PLANNING"), dirty_snapshot=json.dumps(list(result.dirty_files)))
         if result.dirty_files:
             self.store.update(outcome_id, "BLOCKED", error_message="Unrelated dirty worktree changes require review")
             raise RuntimeError("repository has unrelated dirty changes")
@@ -253,6 +256,12 @@ class DevOpsEngine:
         branch = row["working_branch"]
         current = _git(root, "branch", "--show-current")
         if current == branch:
+            # This is the safe resume case: the exact outcome-owned branch is
+            # already checked out and preflight has just verified the tree.
+            # Only the initial planning checkpoint may advance here; all
+            # later states remain unchanged for their own stage guards.
+            if row["status"] == "PLANNING":
+                self.store.update(outcome_id, "IMPLEMENTING")
             return branch
         existing = _git(root, "branch", "--list", branch)
         if existing:
