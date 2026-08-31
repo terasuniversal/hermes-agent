@@ -30436,9 +30436,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if root:
                         register_task_env_overrides(child["task_id"], {"cwd": root, "cwd_source": "session"})
                     try:
+                        memory_context = ""
+                        if root:
+                            from gateway.project_memory import ProjectMemoryStore
+                            project_store = ProjectMemoryStore()
+                            project = await asyncio.to_thread(project_store.find_by_root, root)
+                            if project:
+                                bounded = await asyncio.to_thread(project_store.context, project["project_id"], child["objective"])
+                                memory_context = "\nCompact project memory (facts only): " + json.dumps(bounded, ensure_ascii=False)
                         result = await self._run_agent(
                             child["objective"],
-                            f"The authoritative project root for this outcome is {root}. All writes must remain under it.",
+                            f"The authoritative project root for this outcome is {root}. All writes must remain under it.{memory_context}",
                             [], source, key, session_key=key, task_runtime_task_id=child["task_id"],
                         )
                     finally:
