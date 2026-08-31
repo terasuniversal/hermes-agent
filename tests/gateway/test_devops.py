@@ -27,11 +27,32 @@ def test_parse_devops_refuses_ambient_binding():
 
 def test_create_reuses_same_active_outcome(monkeypatch):
     store = devops.DevOpsStore()
-    existing = {"outcome_id": "dev_existing", "status": "IMPLEMENTING"}
+    existing = {"outcome_id": "dev_existing", "status": "IMPLEMENTING", "repository_root": "C:/repo", "base_branch": "main", "remote": "origin", "request": "same", "updated_at": 2}
     monkeypatch.setattr(devops, "normalize_repository_root", lambda value: __import__("pathlib").Path("C:/repo"))
-    conn = type("Conn", (), {"__enter__": lambda self: self, "__exit__": lambda *args: None, "execute": lambda self, *args: type("Result", (), {"fetchone": lambda self: existing})()})()
+    conn = type("Conn", (), {"__enter__": lambda self: self, "__exit__": lambda *args: None, "execute": lambda self, *args: type("Result", (), {"fetchall": lambda self: [existing]})()})()
     monkeypatch.setattr(devops, "_connect", lambda: conn)
     assert store.create(session_key="s", chat_id="1", project_name="p", repository_root="C:/repo", remote="origin", base_branch="main", working_branch="feat/x", request="same") == existing
+
+
+def test_resumable_selection_prefers_advanced_state_over_newer_planning():
+    rows = [
+        {"outcome_id": "older-advanced", "status": "IMPLEMENTING", "updated_at": 10},
+        {"outcome_id": "newer-planning", "status": "PLANNING", "updated_at": 20},
+    ]
+    assert devops._select_resumable(rows)["outcome_id"] == "older-advanced"
+
+
+def test_resumable_selection_uses_recency_for_equal_state():
+    rows = [
+        {"outcome_id": "old", "status": "IMPLEMENTING", "updated_at": 10},
+        {"outcome_id": "new", "status": "IMPLEMENTING", "updated_at": 20},
+    ]
+    assert devops._select_resumable(rows)["outcome_id"] == "new"
+
+
+def test_resumable_selection_excludes_terminal_rows():
+    rows = [{"outcome_id": "done", "status": "COMPLETED", "updated_at": 99}]
+    assert devops._select_resumable(rows) is None
 
 
 def test_preflight_binds_real_repo_and_reports_clean(tmp_path):

@@ -21,6 +21,21 @@ ACTIVE = ("PLANNING", "IMPLEMENTING", "VALIDATING", "COMMITTING", "PUSHING", "PR
 TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
 WAITING = ("WAITING_FOR_APPROVAL", "WAITING_FOR_CHECKS", "BLOCKED")
 
+# A matching request must resume at the furthest valid workflow checkpoint.
+# ``updated_at`` is only a tie-breaker: an older advanced row is safer to
+# resume than a newer stale PLANNING row.
+_RESUME_STATE_RANK = {
+    "PLANNING": 10,
+    "IMPLEMENTING": 20,
+    "VALIDATING": 30,
+    "COMMITTING": 40,
+    "PUSHING": 50,
+    "PR_OPEN": 60,
+    "WAITING_FOR_CHECKS": 70,
+    "WAITING_FOR_APPROVAL": 80,
+    "BLOCKED": 90,
+}
+
 
 def _connect() -> sqlite3.Connection:
     path = get_hermes_home() / "state.db"
@@ -73,6 +88,31 @@ def _dirty_paths(lines: Iterable[str]) -> tuple[str, ...]:
         # Porcelain rename entries have ``old -> new``; protect both names.
         paths.extend(part.strip() for part in value.split(" -> ") if part.strip())
     return tuple(paths)
+
+
+def _request_identity(value: str) -> str:
+    """Return the stable identity used when resuming an identical request."""
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _select_resumable(rows: Iterable[sqlite3.Row | dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Select one canonical non-terminal outcome deterministically.
+
+    State rank is primary so a stale duplicate cannot regress a workflow to
+    PLANNING.  Recency and outcome id make equal-state selection stable.
+    """
+    candidates = [dict(row) for row in rows if dict(row).get("status") not in TERMINAL]
+    if not candidates:
+        return None
+    selected = max(
+        candidates,
+        key=lambda row: (
+            _RESUME_STATE_RANK.get(str(row.get("status")), -1),
+            float(row.get("updated_at") or 0),
+            str(row.get("outcome_id") or ""),
+        ),
+    )
+    return selected
 
 
 def _relative_safe_path(root: Path, relative: str) -> Path:
@@ -141,9 +181,21 @@ class DevOpsStore:
                remote: str, base_branch: str, working_branch: str, request: str) -> dict[str, Any]:
         root = normalize_repository_root(repository_root)
         with _connect() as conn:
-            existing = conn.execute("SELECT * FROM telegram_devops_outcomes WHERE session_key=? AND repository_root=? AND request=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY updated_at DESC LIMIT 1", (session_key, str(root), request)).fetchone()
+            rows = conn.execute(
+                "SELECT * FROM telegram_devops_outcomes "
+                "WHERE session_key=? AND repository_root=? "
+                "AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+                (session_key, str(root)),
+            ).fetchall()
+            matching = [
+                row for row in rows
+                if str(row["base_branch"]) == str(base_branch)
+                and str(row["remote"]) == str(remote)
+                and _request_identity(row["request"]) == _request_identity(request)
+            ]
+            existing = _select_resumable(matching)
             if existing:
-                return dict(existing)
+                return existing
         record = (f"dev_{uuid.uuid4().hex}", session_key, str(chat_id), project_name,
                   str(root), remote, base_branch, working_branch, request, "PLANNING", "[]", "[]", "[]",
                   None, None, None, "pending", "unknown", 1, None, _now(), _now())
@@ -166,8 +218,12 @@ class DevOpsStore:
 
     def active_for_session(self, session_key: str) -> Optional[dict[str, Any]]:
         with _connect() as conn:
-            row = conn.execute("SELECT * FROM telegram_devops_outcomes WHERE session_key=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY updated_at DESC LIMIT 1", (session_key,)).fetchone()
-            return dict(row) if row else None
+            rows = conn.execute(
+                "SELECT * FROM telegram_devops_outcomes WHERE session_key=? "
+                "AND status NOT IN ('COMPLETED','FAILED','CANCELLED')",
+                (session_key,),
+            ).fetchall()
+            return _select_resumable(rows)
 
     def cancel(self, outcome_id: str) -> bool:
         with _connect() as conn:
