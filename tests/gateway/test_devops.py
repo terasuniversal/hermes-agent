@@ -25,6 +25,29 @@ def test_parse_devops_refuses_ambient_binding():
         devops.parse_devops_request("add docs")
 
 
+def test_gh_uses_resolved_executable_and_exact_repository_cwd(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(devops, "_resolve_executable", lambda name: f"C:/approved/{name}.exe")
+    monkeypatch.setattr(
+        devops.subprocess,
+        "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or type("Result", (), {"stdout": "[]", "stderr": "", "returncode": 0})(),
+    )
+    assert devops._gh(tmp_path, "pr", "list", check=False) == "[]"
+    argv, kwargs = calls[0]
+    assert argv[0][0] == "C:/approved/gh.exe"
+    assert kwargs["cwd"] == str(tmp_path)
+
+
+def test_resolved_executable_falls_back_to_program_files_when_path_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(devops.shutil, "which", lambda _: None)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    candidate = tmp_path / "GitHub CLI"
+    candidate.mkdir()
+    (candidate / "gh.exe").write_text("stub", encoding="utf-8")
+    assert devops._resolve_executable("gh").endswith("GitHub CLI\\gh.exe")
+
+
 def test_create_reuses_same_active_outcome(monkeypatch):
     store = devops.DevOpsStore()
     existing = {"outcome_id": "dev_existing", "status": "IMPLEMENTING", "repository_root": "C:/repo", "base_branch": "main", "remote": "origin", "request": "same", "updated_at": 2}
@@ -302,21 +325,21 @@ def test_merge_and_deploy_are_never_implicit():
         engine.deploy_after_approval("x")
 
 
-def test_merge_requires_waiting_approval_then_uses_explicit_gh_call(monkeypatch):
+def test_merge_requires_waiting_approval_then_uses_explicit_gh_call(monkeypatch, tmp_path):
     store = devops.DevOpsStore()
-    row = {"outcome_id": "x", "status": "WAITING_FOR_APPROVAL", "pr_number": 12, "checks_status": "PASS", "mergeability": "MERGEABLE"}
+    row = {"outcome_id": "x", "status": "WAITING_FOR_APPROVAL", "pr_number": 12, "repository_root": str(tmp_path), "checks_status": "PASS", "mergeability": "MERGEABLE"}
     monkeypatch.setattr(store, "get", lambda _: row)
     calls = []
     monkeypatch.setattr(devops, "_gh", lambda *args, **kwargs: calls.append(args) or "")
     monkeypatch.setattr(store, "update", lambda *args, **kwargs: calls.append(("update", args, kwargs)))
     devops.DevOpsEngine(store).merge_after_approval("x")
-    assert ("pr", "merge", "12", "--merge") in calls
+    assert calls[0][1:] == ("pr", "merge", "12", "--merge")
     assert any(call[0] == "update" and call[1][1] == "COMPLETED" for call in calls if isinstance(call, tuple) and call and call[0] == "update")
 
 
-def test_checks_classify_pending_pass_and_fail(monkeypatch):
+def test_checks_classify_pending_pass_and_fail(monkeypatch, tmp_path):
     store = devops.DevOpsStore()
-    row = {"outcome_id": "x", "pr_number": 12}
+    row = {"outcome_id": "x", "pr_number": 12, "repository_root": str(tmp_path)}
     monkeypatch.setattr(store, "get", lambda _: row)
     seen = []
     monkeypatch.setattr(store, "update", lambda *a, **k: seen.append(k))

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -64,7 +65,7 @@ def _now() -> float:
 
 
 def _git(root: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(["git", "-C", str(root), *args], text=True,
+    proc = subprocess.run([_resolve_executable("git"), "-C", str(root), *args], text=True,
                           capture_output=True, check=False)
     output = (proc.stdout or "").strip()
     if check and proc.returncode:
@@ -72,8 +73,25 @@ def _git(root: Path, *args: str, check: bool = True) -> str:
     return output
 
 
-def _gh(*args: str, check: bool = True) -> str:
-    proc = subprocess.run(["gh", *args], text=True, capture_output=True, check=False)
+def _resolve_executable(name: str) -> str:
+    """Resolve tools for detached Windows tasks without ambient PATH reliance."""
+    found = shutil.which(name)
+    if found:
+        return found
+    program_files = [os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles")]
+    candidates = {
+        "git": [Path(base) / "Git" / "cmd" / "git.exe" for base in program_files if base],
+        "gh": [Path(base) / "GitHub CLI" / "gh.exe" for base in program_files if base],
+    }.get(name, [])
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError(f"{name}.exe is unavailable to the Hermes background runtime")
+
+
+def _gh(root: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run([_resolve_executable("gh"), *args], cwd=str(root), text=True,
+                          capture_output=True, check=False)
     output = (proc.stdout or "").strip()
     if check and proc.returncode:
         raise RuntimeError(f"gh {' '.join(args)} failed: {(proc.stderr or output).strip()[:500]}")
@@ -497,13 +515,14 @@ class DevOpsEngine:
         row = self.store.get(outcome_id)
         if not row:
             raise ValueError("unknown DevOps outcome")
-        existing = _gh("pr", "list", "--head", row["working_branch"], "--json", "number,url,state", check=False)
+        root = Path(row["repository_root"])
+        existing = _gh(root, "pr", "list", "--head", row["working_branch"], "--json", "number,url,state", check=False)
         parsed = json.loads(existing or "[]")
         if parsed:
             pr = parsed[0]
         else:
             try:
-                raw = _gh("pr", "create", "--base", row["base_branch"], "--head", row["working_branch"], "--title", title[:120], "--body", body[:4000])
+                raw = _gh(root, "pr", "create", "--base", row["base_branch"], "--head", row["working_branch"], "--title", title[:120], "--body", body[:4000])
             except RuntimeError as exc:
                 self.store.update(outcome_id, "BLOCKED", error_message=str(exc))
                 raise
@@ -515,7 +534,7 @@ class DevOpsEngine:
         row = self.store.get(outcome_id)
         if not row or not row.get("pr_number"):
             raise ValueError("PR is not open")
-        raw = _gh("pr", "checks", str(row["pr_number"]), "--json", "state", check=False)
+        raw = _gh(Path(row["repository_root"]), "pr", "checks", str(row["pr_number"]), "--json", "state", check=False)
         checks = json.loads(raw or "[]")
         states = {str(item.get("state", "")).upper() for item in checks}
         status = "FAIL" if states & {"FAILURE", "ERROR", "CANCELLED"} else "PASS" if states and states <= {"SUCCESS", "SKIPPED"} else "PENDING"
@@ -538,7 +557,7 @@ class DevOpsEngine:
             raise PermissionError("merge requires passing checks")
         if str(row.get("mergeability") or "").upper() in {"CONFLICTING", "CONFLICT", "BLOCKED"}:
             raise PermissionError("merge is blocked by PR conflict or policy")
-        _gh("pr", "merge", str(row["pr_number"]), "--merge")
+        _gh(Path(row["repository_root"]), "pr", "merge", str(row["pr_number"]), "--merge")
         self.store.update(outcome_id, "COMPLETED")
 
     def deploy_after_approval(self, outcome_id: str) -> None:
