@@ -413,7 +413,9 @@ class DevOpsEngine:
         if selected_keys != owned_keys:
             raise RuntimeError("commit paths do not match persisted outcome ownership")
         if row.get("commit_sha"):
-            return str(row["commit_sha"])
+            sha = str(row["commit_sha"])
+            self.store.update(outcome_id, "PUSHING", commit_sha=sha, commit_at=row.get("commit_at") or _now())
+            return sha
         # Recover a crash after git commit but before durable persistence by
         # recognizing an exact HEAD containing only the owned artifact.
         head_paths = set(_git(root, "show", "--format=", "--name-only", "HEAD").splitlines())

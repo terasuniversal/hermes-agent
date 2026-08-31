@@ -228,6 +228,21 @@ def test_commit_owned_rejects_outside_root(monkeypatch, tmp_path):
         engine.commit_owned("x", ["../outside.txt"], "bad")
 
 
+def test_persisted_commit_sha_resumes_to_pushing_without_new_commit(monkeypatch, tmp_path):
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": "COMMITTING", "repository_root": str(tmp_path),
+        "dirty_snapshot": "[]", "owned_paths": '["v4-test.txt"]',
+        "commit_sha": "a" * 40, "commit_at": 123.0,
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    sha = devops.DevOpsEngine(store).commit_owned("x", ["v4-test.txt"], "test")
+    assert sha == "a" * 40
+    assert updates[-1][0][1] == "PUSHING"
+
+
 def test_dirty_preflight_blocks_without_mutation(monkeypatch):
     store = devops.DevOpsStore()
     row = {"outcome_id": "x", "repository_root": "C:/repo", "remote": "origin"}
