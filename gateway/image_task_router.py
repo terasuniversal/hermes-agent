@@ -70,6 +70,32 @@ _IMAGE_INTENT_RE = re.compile(
     "|".join(_IMAGE_GENERATE_PATTERNS + _IMAGE_EDIT_PATTERNS), re.IGNORECASE
 )
 
+# Attachment-scoped edit-intent verbs. When the inbound Telegram turn
+# already carries an image attachment, the noun ("image"/"photo"/"gambar")
+# immediately after the verb is redundant — the attachment itself supplies
+# it. Requiring that noun caused a second false-negative on live task
+# 1efbf72412bd4c28a2119200932b30f6: caption "Edit this attached image."
+# does not match ``edit\s+(gambar|image|photo)`` because "this attached"
+# intervenes between the verb and the noun. This pattern is intentionally
+# scoped to has_attachment=True call sites only (see
+# ``_has_attachment_edit_intent``) — without an attachment, a bare "edit"
+# verb is far too broad and would misclassify ordinary coding requests
+# ("edit this function") as IMAGE_EDIT.
+_ATTACHMENT_EDIT_INTENT_RE = re.compile(
+    r"\b(edit|change|modify|update|replace|adjust|retouch|redesign|"
+    r"tukar|ubah|sunting)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_attachment_edit_intent(text: Optional[str]) -> bool:
+    """True when *text* expresses edit intent for an ALREADY-ATTACHED image.
+
+    Only meaningful when the caller has independently confirmed an image
+    attachment is present on this turn — see ``is_image_task``.
+    """
+    return bool(_ATTACHMENT_EDIT_INTENT_RE.search((text or "").strip()))
+
 # Aspect-ratio hints -> the unified image_gen_provider aspect_ratio enum.
 _ASPECT_HINTS = [
     (re.compile(r"\bsquare\b|\binstagram\b", re.IGNORECASE), "square"),
@@ -93,16 +119,24 @@ def is_image_task(text: Optional[str], *, has_attachment: bool, topic_name: Opti
       1. Inside the "Design & Image" topic (by name, case-insensitive) with
          any non-empty text: prefer the image workflow automatically, per
          the task brief's TOPIC BEHAVIOR requirement.
-      2. Outside that topic: only when the text explicitly matches an
-         image-intent phrase. A bare attachment with no instructive text is
-         NOT auto-classified as an image task outside the Design topic —
-         avoids surprising a user who pastes a screenshot into an unrelated
-         topic for the coding agent to read.
+      2. An image attachment plus attachment-scoped edit intent (e.g. "Edit
+         this attached image.") — see ``_has_attachment_edit_intent``. Live
+         task 1efbf72412bd4c28a2119200932b30f6 showed the noun-requiring
+         ``_IMAGE_EDIT_PATTERNS`` regexes miss this common phrasing when an
+         attachment is already present; the attachment itself confirms
+         image intent, so only the verb needs to match.
+      3. Outside that topic, without an attachment: only when the text
+         explicitly matches an image-intent phrase. A bare attachment with
+         no instructive text is NOT auto-classified as an image task
+         outside the Design topic — avoids surprising a user who pastes a
+         screenshot into an unrelated topic for the coding agent to read.
     """
     stripped = (text or "").strip()
     topic_lc = (topic_name or "").strip().lower()
     in_design_topic = topic_lc == "design & image" or topic_lc.startswith("design & image")
     if in_design_topic and (stripped or has_attachment):
+        return True
+    if has_attachment and _has_attachment_edit_intent(stripped):
         return True
     if not stripped:
         return False

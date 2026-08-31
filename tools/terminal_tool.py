@@ -3066,6 +3066,24 @@ def terminal_tool(
         from tools.approval import get_current_session_key
 
         session_key = get_current_session_key(default="") or (task_id or "")
+        # A gateway context's ambient session key is the conversation key
+        # (``agent:...``), while durable Telegram task rows use the exact
+        # chat/topic key (``telegram:<chat>:<thread>``). Prefer the durable
+        # row when this tool call belongs to one so process ownership can be
+        # resolved by both /status and /cancel.
+        if task_id:
+            try:
+                from gateway.task_persistence import get_task_row
+
+                durable_row = get_task_row(task_id)
+                if durable_row and durable_row.get("session_key"):
+                    session_key = str(durable_row["session_key"])
+            except Exception:
+                logger.debug(
+                    "terminal: durable task session lookup failed task_id=%s",
+                    task_id,
+                    exc_info=True,
+                )
 
         # Hard-block: gateway lifecycle commands (systemctl/launchctl/hermes
         # restart|stop|uninstall targeting hermes-gateway) must never run inside the

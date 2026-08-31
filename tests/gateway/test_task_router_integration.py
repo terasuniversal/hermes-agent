@@ -61,6 +61,36 @@ def fake_runtime_kwargs(monkeypatch):
 
 class TestGatewayRouteTelegramTaskRisk:
     @pytest.mark.asyncio
+    async def test_explicit_codex_only_survives_telegram_risk_and_approval_routing(
+        self, fake_runtime_kwargs,
+    ):
+        runner = _make_runner()
+        adapter = runner.adapters[Platform.TELEGRAM]
+        adapter.send_task_approval = AsyncMock(
+            return_value=SimpleNamespace(success=True, message_id="codex-only-1")
+        )
+        event = _make_event(
+            "Use Codex only. Do not invoke Claude. Deploy this to production.",
+            thread_id="17585",
+        )
+        session_key = runner._session_key_for_source(event.source)
+
+        paused, task_id = await runner._route_telegram_task_risk(
+            source=event.source, session_key=session_key,
+            message_text=event.text, event=event,
+        )
+
+        assert paused is True
+        assert task_id is None
+        proposed = adapter.send_task_approval.await_args.kwargs["proposed_agent"]
+        assert "openai-codex" in proposed
+        assert "claude" not in proposed.lower()
+        route = get_task_registry().list_for_session(
+            f"telegram:{event.source.chat_id}:{event.source.thread_id}"
+        )[0]
+        assert route.agent.provider == "openai-codex"
+
+    @pytest.mark.asyncio
     async def test_low_risk_task_routes_to_codex_without_pausing(self, fake_runtime_kwargs):
         runner = _make_runner()
         event = _make_event("please summarize this article", thread_id="17585")

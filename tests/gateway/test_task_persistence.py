@@ -17,7 +17,10 @@ load_from_persistence() on it -- there is no in-memory state shared with
 the object that ran before "restart".
 """
 
+import asyncio
+
 import pytest
+from types import SimpleNamespace
 
 import gateway.task_persistence as tp
 from gateway.task_router import (
@@ -26,6 +29,7 @@ from gateway.task_router import (
     TaskApprovalRegistry,
     TaskApprovalStatus,
 )
+from gateway.task_runtime import TaskRuntimeRegistry, TaskState
 
 
 @pytest.fixture(autouse=True)
@@ -342,3 +346,298 @@ class TestStaleExecutingRecovery:
         reloaded = restarted.get(route.task_id)
         assert reloaded.execution_status == tp.RECOVERY_REQUIRED
         assert reloaded.status == TaskApprovalStatus.APPROVED
+
+
+def test_runtime_heartbeat_and_cancellation_are_durable(registry):
+    route = _create_low_risk(registry, dedupe_key="runtime:1")
+    runtime = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    runtime.record_iteration(meaningful_progress=True)
+    runtime.provider_retry()
+    runtime.request_cancel()
+    row = tp.get_task_row(route.task_id)
+    assert row["iteration_count"] == 1
+    assert row["provider_retry_count"] == 1
+    assert row["cancellation_requested"] == 1
+    assert row["execution_started_at"] is not None
+    assert row["execution_deadline"] is not None
+
+
+def test_waiting_for_user_is_durable_and_does_not_tick_watchdog(registry):
+    route = _create_low_risk(registry, dedupe_key="runtime:2")
+    runtime = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    runtime.enter_clarification("clarify-1", "Which option?")
+    before = runtime.iteration_count
+    assert runtime.watchdog(runtime.execution_deadline + 999) == TaskState.WAITING_FOR_USER
+    assert runtime.iteration_count == before
+    row = tp.get_task_row(route.task_id)
+    assert row["execution_status"] == "waiting_for_user"
+    assert row["clarification_question"] == "Which option?"
+    restarted = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    assert restarted.state == TaskState.WAITING_FOR_USER
+    assert restarted.execution_deadline == runtime.execution_deadline
+
+
+def test_clarification_answer_is_single_use_and_resumable(registry):
+    route = _create_low_risk(registry, dedupe_key="runtime:3")
+    runtime = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    runtime.enter_clarification("clarify-2", "Continue?")
+    assert tp.attach_user_response(route.task_id, "yes")
+    assert not tp.attach_user_response(route.task_id, "again")
+    row = tp.get_task_row(route.task_id)
+    assert row["execution_status"] == "resumable"
+    assert row["continuation_context"] == "yes"
+
+
+@pytest.mark.asyncio
+async def test_clarification_resume_reenters_same_codex_task_once(registry):
+    """A clarification answer starts a fresh turn without changing routing."""
+    from gateway.platforms.base import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+    from gateway.config import Platform
+
+    route = _create_low_risk(registry, dedupe_key="resume:codex")
+    runtime = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    runtime.enter_clarification("clarify-codex", "alpha.txt or beta.txt?")
+
+    assert tp.attach_user_response(route.task_id, "alpha.txt")
+    assert not tp.attach_user_response(route.task_id, "alpha.txt")
+
+    resumed_events = []
+
+    async def handle_message(event):
+        resumed_events.append(event)
+        # The real handler completes the durable route after the fresh turn.
+        tp.mark_executed(route.task_id, success=True)
+
+    runner = object.__new__(GatewayRunner)
+    runner._handle_message = handle_message
+    ctx = SimpleNamespace(
+        source=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id=route.chat_id,
+            user_id=route.user_id,
+            thread_id=route.thread_id,
+        )
+    )
+
+    await runner._schedule_waiting_task_resume(route.task_id, "alpha.txt", ctx)
+
+    assert len(resumed_events) == 1
+    event = resumed_events[0]
+    assert event.metadata["task_router_resume_task_id"] == route.task_id
+    assert event.metadata["task_runtime_task_id"] == route.task_id
+    assert "alpha.txt" in event.text
+    row = tp.get_task_row(route.task_id)
+    assert row["task_id"] == route.task_id
+    assert row["selected_provider"] == "openai-codex"
+    assert row["selected_model"] == "gpt-5.6-luna"
+    assert row["execution_status"] == "executed"
+
+
+@pytest.mark.asyncio
+async def test_busy_cancel_marks_running_telegram_task_cancelled(registry):
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+    from gateway.task_runtime import get_task_runtime_registry
+
+    route = _create_low_risk(registry, dedupe_key="cancel:active")
+    assert registry.consume_for_execution(route.task_id) is not None
+    runtime = get_task_runtime_registry().start(route.task_id, route.session_key)
+    agent = SimpleNamespace(_task_runtime=runtime)
+    interrupted = []
+
+    runner = object.__new__(GatewayRunner)
+    runner._peek_session_state = lambda _key: SimpleNamespace(
+        turn=SimpleNamespace(agent=agent)
+    )
+
+    async def interrupt(*args, **kwargs):
+        interrupted.append(True)
+
+    runner._interrupt_and_clear_session = interrupt
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id=route.chat_id, user_id=route.user_id)
+    result = await runner._busy_stop_command(
+        SimpleNamespace(), route.session_key, source
+    )
+
+    assert interrupted == [True]
+    assert result is not None
+    row = tp.get_task_row(route.task_id)
+    assert row["execution_status"] == "cancelled"
+    assert row["cancellation_requested"] == 1
+    assert runtime.cancellation_requested_now()
+
+
+@pytest.mark.asyncio
+async def test_cancel_resolves_running_process_after_outer_telegram_handler_released(
+    registry, monkeypatch
+):
+    """A live subprocess remains cancellable after the turn worker is gone."""
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource, build_telegram_topic_session_key
+
+    route = _create_low_risk(registry, dedupe_key="cancel:process-session")
+    assert registry.consume_for_execution(route.task_id) is not None
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id=route.chat_id,
+        user_id=route.user_id,
+        thread_id=route.thread_id,
+    )
+    topic_key = build_telegram_topic_session_key(source.chat_id, source.thread_id)
+    killed = []
+
+    class ProcessRegistryStub:
+        def list_sessions(self, task_id=None, session_key=None):
+            assert session_key == topic_key
+            # The process is still alive, but the outer handler no longer has
+            # an agent/session slot. Its task_id intentionally models an old
+            # process created before durable task-id propagation.
+            return [{
+                "session_id": "proc_live_codex",
+                "task_id": "legacy-session-id",
+                "session_key": topic_key,
+                "status": "running",
+                "pid": 9444,
+            }]
+
+        def kill_process(self, session_id, **kwargs):
+            killed.append((session_id, kwargs.get("source")))
+            return {"status": "killed"}
+
+    monkeypatch.setattr("tools.process_registry.process_registry", ProcessRegistryStub())
+    runner = object.__new__(GatewayRunner)
+    runner._peek_session_state = lambda _key: None
+
+    async def interrupt(*args, **kwargs):
+        return None
+
+    runner._interrupt_and_clear_session = interrupt
+    result = await runner._busy_stop_command(SimpleNamespace(), route.session_key, source)
+
+    assert result is not None
+    assert killed == [("proc_live_codex", "telegram.task_cancel")]
+    row = tp.get_task_row(route.task_id)
+    assert row["execution_status"] == "cancelled"
+    assert row["cancellation_requested"] == 1
+
+
+@pytest.mark.asyncio
+async def test_no_agent_stop_handler_calls_canonical_durable_cancel(registry, monkeypatch):
+    """The cold/no-agent /cancel path must not return the idle response early."""
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource
+
+    route = _create_low_risk(registry, dedupe_key="cancel:no-agent-handler")
+    assert registry.consume_for_execution(route.task_id) is not None
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id=route.chat_id,
+        user_id=route.user_id,
+        thread_id=route.thread_id,
+    )
+    runner = object.__new__(GatewayRunner)
+    runner._running_agents = {}
+    runner.session_store = object()
+    runner._async_session_store = SimpleNamespace(
+        _store=runner.session_store,
+        get_or_create_session=lambda _source: _async_value(
+            SimpleNamespace(session_key=route.session_key)
+        )
+    )
+
+    async def canonical_cancel(*args, **kwargs):
+        return True
+
+    runner._cancel_active_telegram_task = canonical_cancel
+    result = await runner._handle_stop_command(
+        SimpleNamespace(source=source),
+    )
+    assert "No active task to stop" not in str(result)
+
+
+async def _async_value(value):
+    return value
+
+
+@pytest.mark.asyncio
+async def test_cancel_process_lookup_does_not_cross_telegram_topics(registry, monkeypatch):
+    from gateway.config import Platform
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource, build_telegram_topic_session_key
+
+    route = _create_low_risk(registry, dedupe_key="cancel:topic-boundary")
+    assert registry.consume_for_execution(route.task_id) is not None
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id=route.chat_id,
+        user_id=route.user_id,
+        thread_id=route.thread_id,
+    )
+    topic_key = build_telegram_topic_session_key(source.chat_id, source.thread_id)
+    killed = []
+
+    class ProcessRegistryStub:
+        def list_sessions(self, task_id=None, session_key=None):
+            assert session_key == topic_key
+            return []
+
+        def kill_process(self, session_id, **kwargs):
+            killed.append(session_id)
+
+    monkeypatch.setattr("tools.process_registry.process_registry", ProcessRegistryStub())
+    runner = object.__new__(GatewayRunner)
+    runner._peek_session_state = lambda _key: None
+
+    async def interrupt(*args, **kwargs):
+        return None
+
+    runner._interrupt_and_clear_session = interrupt
+    await runner._busy_stop_command(SimpleNamespace(), route.session_key, source)
+    assert killed == []
+
+
+@pytest.mark.asyncio
+async def test_background_process_keeps_task_executing_until_process_exit(
+    registry, monkeypatch
+):
+    """A detached process cannot make its Telegram task terminal early."""
+    from gateway.run import GatewayRunner
+
+    route = _create_low_risk(registry, dedupe_key="cancel:process-lifecycle")
+    assert registry.consume_for_execution(route.task_id) is not None
+    process_done = False
+
+    class ProcessRegistryStub:
+        def list_sessions(self, task_id=None, session_key=None):
+            if task_id:
+                return [{
+                    "session_id": "proc_owned",
+                    "task_id": route.task_id,
+                    "session_key": route.session_key,
+                    "status": "running",
+                    "pid": 31500,
+                }]
+            return [] if process_done else [{
+                "session_id": "proc_owned",
+                "task_id": route.task_id,
+                "session_key": route.session_key,
+                "status": "running",
+                "pid": 31500,
+            }]
+
+    monkeypatch.setattr("tools.process_registry.process_registry", ProcessRegistryStub())
+    runner = object.__new__(GatewayRunner)
+    runner._mark_task_route_executed(route.task_id, {"success": True})
+
+    assert tp.get_task_row(route.task_id)["execution_status"] == "executing"
+    process_done = True
+    for _ in range(30):
+        if tp.get_task_row(route.task_id)["execution_status"] == "executed":
+            break
+        await asyncio.sleep(0.05)
+    assert tp.get_task_row(route.task_id)["execution_status"] == "executed"

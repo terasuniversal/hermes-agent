@@ -375,6 +375,8 @@ def clarify_tool(
             try:
                 return _run_batch(normalized, callback, str(question or "").strip())
             except Exception as exc:
+                if exc.__class__.__name__ == "ClarificationSuspended":
+                    raise
                 return tool_error(f"Failed to get user input: {exc}")
         # Empty questions array → fall through to the single-question path.
 
@@ -415,6 +417,11 @@ def clarify_tool(
     try:
         raw_response = _invoke_callback(callback, question, choices, multi_select)
     except Exception as exc:
+        # The durable Telegram gateway intentionally unwinds instead of
+        # blocking a worker on wait_for_response. CLI/TUI callbacks retain
+        # their existing synchronous behavior.
+        if exc.__class__.__name__ == "ClarificationSuspended":
+            raise
         return tool_error(f"Failed to get user input: {exc}")
 
     if multi_select and choices is not None:

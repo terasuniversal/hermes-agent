@@ -13,6 +13,80 @@ from gateway.platforms.base import MessageEvent
 from gateway.session import SessionEntry, SessionSource, build_session_key
 
 
+@pytest.mark.asyncio
+async def test_status_prefers_active_durable_task_route_over_stale_session_model(monkeypatch):
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-active-task",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    runner = _make_runner(session_entry)
+    runner._session_db._db.get_session.return_value = {
+        "model": "claude-sonnet-5", "billing_provider": "anthropic",
+    }
+    monkeypatch.setattr(
+        "gateway.task_persistence.list_tasks_for_session",
+        lambda session_key, limit=10: [{
+            "task_id": "task-codex",
+            "execution_status": "waiting_for_user",
+            "selected_provider": "openai-codex",
+            "selected_model": "gpt-5.6-luna",
+            "updated_at": 2,
+        }],
+    )
+
+    result = await runner._handle_status_command(_make_event("/status"))
+
+    assert "Active task: task-codex (waiting_for_user)" in result
+    assert "Session default: claude-sonnet-5 (anthropic)" in result
+    assert "Active task route: openai-codex / gpt-5.6-luna" in result
+    assert "Task state: WAITING_FOR_USER" in result
+    assert "Task ID: task-codex" in result
+
+
+@pytest.mark.asyncio
+async def test_status_reports_owned_process_when_outer_agent_slot_is_released(monkeypatch):
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-active-process",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+    )
+    runner = _make_runner(session_entry)
+    monkeypatch.setattr(
+        "gateway.task_persistence.list_tasks_for_session",
+        lambda session_key, limit=10: [{
+            "task_id": "task-codex-process",
+            "execution_status": "executing",
+            "selected_provider": "openai-codex",
+            "selected_model": "gpt-5.6-luna",
+            "updated_at": 2,
+        }],
+    )
+
+    class ProcessRegistryStub:
+        def list_sessions(self, task_id=None, session_key=None):
+            return [{
+                "session_id": "proc_2fcaabca20c6",
+                "pid": 31500,
+                "status": "running",
+            }]
+
+    monkeypatch.setattr("tools.process_registry.process_registry", ProcessRegistryStub())
+    result = await runner._handle_status_command(_make_event("/status"))
+
+    assert "Active task: task-codex-process (executing)" in result
+    assert "Active task route: openai-codex / gpt-5.6-luna" in result
+    assert "Process session: proc_2fcaabca20c6" in result
+    assert "PID: 31500" in result
+    assert "**Agent Running:** No" in result
+
+
 def _make_source(platform: Platform = Platform.TELEGRAM) -> SessionSource:
     return SessionSource(
         platform=platform,

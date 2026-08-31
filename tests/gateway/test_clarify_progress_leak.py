@@ -76,6 +76,19 @@ class ClarifyThenToolAgent:
         return {"final_response": "done", "messages": [], "api_calls": 1}
 
 
+class ResumeWatchdogAgent:
+    """Keeps the fresh resumed executor pending through one watchdog poll."""
+
+    last = None
+
+    def __init__(self, **kwargs):
+        type(self).last = self
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        time.sleep(5.2)
+        return {"final_response": "resumed", "messages": [], "api_calls": 1}
+
+
 def _make_runner(adapter):
     gateway_run = importlib.import_module("gateway.run")
     GatewayRunner = gateway_run.GatewayRunner
@@ -154,3 +167,60 @@ async def test_clarify_tool_never_renders_progress_bubble(monkeypatch, tmp_path,
     assert "Asking" not in all_content
     # The unrelated terminal tool still renders progress normally.
     assert "pwd" in all_content
+
+
+@pytest.mark.asyncio
+async def test_resumed_telegram_turn_reaches_watchdog_without_scope_nameerror(
+    monkeypatch, tmp_path
+):
+    """A fresh clarification resume reaches the real _run_agent_inner poll."""
+    import gateway.task_persistence as task_persistence
+    from gateway.run import GatewayRunner
+    from gateway.task_router import AgentSelection, RiskLevel, TaskApprovalRegistry
+    from gateway.task_runtime import TaskRuntimeRegistry
+
+    monkeypatch.setattr(task_persistence, "_db_path", lambda: tmp_path / "state.db")
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "10")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
+
+    registry = TaskApprovalRegistry()
+    route = registry.create_or_get(
+        dedupe_key="resume-watchdog",
+        session_key="telegram:123:general",
+        chat_id="123",
+        thread_id="",
+        user_id="42",
+        request_text="Create alpha.txt after clarification.",
+        risk=RiskLevel.LOW,
+        agent=AgentSelection(provider="openai-codex", model="gpt-5.6-luna"),
+    )
+    runtime = TaskRuntimeRegistry().start(route.task_id, route.session_key)
+    runtime.enter_clarification("clarify-1", "alpha.txt or beta.txt?")
+    assert task_persistence.attach_user_response(route.task_id, "alpha.txt")
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = ResumeWatchdogAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+
+    adapter = ProgressCaptureAdapter(platform=Platform.TELEGRAM)
+    runner = _make_runner(adapter)
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", user_id="42")
+
+    result = await runner._run_agent(
+        message="[Clarification answer]: alpha.txt",
+        context_prompt="",
+        history=[],
+        source=source,
+        session_id="session-resume",
+        session_key="telegram:123:general",
+        task_runtime_task_id=route.task_id,
+    )
+
+    assert result["final_response"] == "resumed"
+    assert ResumeWatchdogAgent.last._task_runtime.task_id == route.task_id
+    assert ResumeWatchdogAgent.last._task_runtime.iteration_count == 0
+    assert "_turn_started_monotonic" not in (result.get("error") or "")

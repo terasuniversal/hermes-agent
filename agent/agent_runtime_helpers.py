@@ -3315,6 +3315,15 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     if not isinstance(function_args, dict):
         function_args = {}
 
+    # Gateway Telegram turns attach a durable task runtime to the agent. Some
+    # reconstructed/legacy paths still hand this helper the conversation
+    # session id; never let that identity escape into terminal/process tools.
+    # The durable task id is the ownership key used by /status and /cancel.
+    runtime_task = getattr(agent, "_task_runtime", None)
+    durable_task_id = str(getattr(runtime_task, "task_id", "") or "")
+    if durable_task_id:
+        effective_task_id = durable_task_id
+
     _tool_middleware_trace = list(tool_request_middleware_trace or [])
     try:
         from hermes_cli.middleware import apply_tool_request_middleware

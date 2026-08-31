@@ -2582,6 +2582,8 @@ class ProcessRegistry:
             entry = {
                 "session_id": s.id,
                 "command": s.command[:200],
+                "task_id": s.task_id,
+                "session_key": s.session_key,
                 "cwd": s.cwd,
                 "pid": s.pid,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(s.started_at)),
