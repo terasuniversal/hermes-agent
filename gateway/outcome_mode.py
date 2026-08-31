@@ -384,7 +384,7 @@ class OutcomeEngine:
                 self.store.finish_if_done(outcome_id, "All planned tasks completed.")
                 return self.store.get(outcome_id)  # type: ignore[return-value]
             if self.router:
-                decision = self.router(task)
+                decision = self.router(task, previous=task)
                 self.store.set_route(task["task_id"], decision)
                 task.update({"risk_level": decision.risk_level.lower(), "route": decision.route, "provider": decision.provider, "model": decision.model})
                 if decision.route == "blocked":

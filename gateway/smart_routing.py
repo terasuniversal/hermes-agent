@@ -38,7 +38,13 @@ CLAUDE = ("anthropic", "claude-sonnet-5")
 
 def classify_outcome_risk(task: Mapping[str, object]) -> RiskLevel:
     text = f"{task.get('title', '')} {task.get('objective', '')}"
-    return classify_task_risk(text)
+    risk = classify_task_risk(text)
+    # The shared classifier intentionally defaults short routine text to LOW;
+    # outcome planning treats explicit implementation/refactor work as the
+    # next bounded policy tier without changing the inbound Telegram router.
+    if risk is RiskLevel.LOW and re.search(r"\bimplementation\b|\brefactor(?:ing)?\b", text, re.I):
+        return RiskLevel.MEDIUM
+    return risk
 
 
 def choose_route(
@@ -64,6 +70,8 @@ def choose_route(
     text = f"{task.get('title', '')} {task.get('objective', '')}".lower()
     if str(task.get("route") or "").lower() in {"image", "image-provider"} or re.search(r"\bimage\b|\bgenerate image\b|\bedit image\b", text):
         provider, model = str(task.get("provider") or "image"), str(task.get("model") or "")
+        if availability.get(provider, ProviderAvailability.AVAILABLE.value) == ProviderAvailability.UNAVAILABLE.value:
+            return RouteDecision(provider, model, "LOW", "blocked", "Image provider unavailable", "no Codex or Claude fallback", False, time.time())
         return RouteDecision(provider, model, "LOW", "image-provider", "Image operation", "no text-model fallback", False, time.time())
 
     if risk in (RiskLevel.HIGH, RiskLevel.CRITICAL):
@@ -73,4 +81,6 @@ def choose_route(
 
     # Codex remains the default, including LIMITED state; quota pressure does
     # not justify consuming the reserved specialist quota for routine work.
+    if availability.get(CODEX[0], ProviderAvailability.AVAILABLE.value) == ProviderAvailability.UNAVAILABLE.value:
+        return RouteDecision(CODEX[0], CODEX[1], risk.name, "blocked", "Codex provider unavailable", "blocked; no silent Claude fallback", False, time.time())
     return RouteDecision(CODEX[0], CODEX[1], risk.name, "codex", f"Codex — {risk.name} implementation task", "Codex only unless explicitly approved", False, time.time())
