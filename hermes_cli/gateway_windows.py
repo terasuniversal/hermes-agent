@@ -604,12 +604,19 @@ def _build_gateway_vbs_script(
     """
     python_exe_path, venv_dir, extra_pythonpath = _resolve_detached_python(python_path)
 
-    prog_args = [python_exe_path, "-m", "hermes_cli.main"]
+    prog_args = ["-m", "hermes_cli.main"]
     if profile_arg:
         prog_args.extend(profile_arg.split())
     prog_args.extend(["gateway", "run"])
     # list2cmdline gives CreateProcess-correct quoting for WScript.Shell.Run.
-    command_line = subprocess.list2cmdline(prog_args)
+    capture_args = [
+        python_exe_path,
+        "-m",
+        "hermes_cli.windows_gateway_launcher",
+        "--",
+        *prog_args,
+    ]
+    command_line = subprocess.list2cmdline(capture_args)
 
     repo_root = _preserve_hermes_home_path(Path(__file__).resolve().parent.parent)
     static_pythonpath = os.pathsep.join(
@@ -626,6 +633,8 @@ def _build_gateway_vbs_script(
         f"env.Item({_quote_vbs_string('PYTHONIOENCODING')}) = {_quote_vbs_string('utf-8')}",
         f"env.Item({_quote_vbs_string('HERMES_GATEWAY_DETACHED')}) = {_quote_vbs_string('1')}",
         f"env.Item({_quote_vbs_string('HERMES_GATEWAY_SOURCE_DIRTY')}) = {_quote_vbs_string('0')}",
+        f"env.Item({_quote_vbs_string('HERMES_GATEWAY_LOG_DIR')}) = {_quote_vbs_string(str(Path(hermes_home) / 'gateway-service' / 'logs'))}",
+        f"env.Item({_quote_vbs_string('HERMES_GATEWAY_WORKING_DIR')}) = {_quote_vbs_string(working_dir)}",
         f"env.Item({_quote_vbs_string('VIRTUAL_ENV')}) = {_quote_vbs_string(_preserve_hermes_home_path(venv_dir))}",
         # Mirror the cmd wrapper's ``PYTHONPATH=<static>;%PYTHONPATH%``: chain onto
         # whatever PYTHONPATH the task environment already carries, at runtime.
