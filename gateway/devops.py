@@ -140,6 +140,10 @@ class DevOpsStore:
     def create(self, *, session_key: str, chat_id: str, project_name: str, repository_root: str,
                remote: str, base_branch: str, working_branch: str, request: str) -> dict[str, Any]:
         root = normalize_repository_root(repository_root)
+        with _connect() as conn:
+            existing = conn.execute("SELECT * FROM telegram_devops_outcomes WHERE session_key=? AND repository_root=? AND request=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY updated_at DESC LIMIT 1", (session_key, str(root), request)).fetchone()
+            if existing:
+                return dict(existing)
         record = (f"dev_{uuid.uuid4().hex}", session_key, str(chat_id), project_name,
                   str(root), remote, base_branch, working_branch, request, "PLANNING", "[]", "[]", "[]",
                   None, None, None, "pending", "unknown", 1, None, _now(), _now())

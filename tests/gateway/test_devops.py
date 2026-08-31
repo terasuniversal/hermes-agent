@@ -25,6 +25,15 @@ def test_parse_devops_refuses_ambient_binding():
         devops.parse_devops_request("add docs")
 
 
+def test_create_reuses_same_active_outcome(monkeypatch):
+    store = devops.DevOpsStore()
+    existing = {"outcome_id": "dev_existing", "status": "IMPLEMENTING"}
+    monkeypatch.setattr(devops, "normalize_repository_root", lambda value: __import__("pathlib").Path("C:/repo"))
+    conn = type("Conn", (), {"__enter__": lambda self: self, "__exit__": lambda *args: None, "execute": lambda self, *args: type("Result", (), {"fetchone": lambda self: existing})()})()
+    monkeypatch.setattr(devops, "_connect", lambda: conn)
+    assert store.create(session_key="s", chat_id="1", project_name="p", repository_root="C:/repo", remote="origin", base_branch="main", working_branch="feat/x", request="same") == existing
+
+
 def test_preflight_binds_real_repo_and_reports_clean(tmp_path):
     devops._git(tmp_path, "init")
     devops._git(tmp_path, "config", "user.email", "test@example.invalid")
