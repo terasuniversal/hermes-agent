@@ -1,0 +1,288 @@
+"""Durable, approval-gated Git/GitHub workflow primitives for V4.
+
+The engine is deliberately provider-neutral: V3.1 decides who may implement;
+this module performs only bounded, explicit Git/GitHub transitions.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+import sqlite3
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+from hermes_constants import get_hermes_home
+
+ACTIVE = ("PLANNING", "IMPLEMENTING", "VALIDATING", "COMMITTING", "PUSHING", "PR_OPEN")
+TERMINAL = ("COMPLETED", "FAILED", "CANCELLED")
+WAITING = ("WAITING_FOR_APPROVAL", "WAITING_FOR_CHECKS", "BLOCKED")
+
+
+def _connect() -> sqlite3.Connection:
+    path = get_hermes_home() / "state.db"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS telegram_devops_outcomes (
+        outcome_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, chat_id TEXT NOT NULL,
+        project_name TEXT, repository_root TEXT NOT NULL, remote TEXT NOT NULL,
+        base_branch TEXT NOT NULL, working_branch TEXT NOT NULL, request TEXT NOT NULL,
+        status TEXT NOT NULL, dirty_snapshot TEXT NOT NULL DEFAULT '[]',
+        validation_commands TEXT NOT NULL DEFAULT '[]', validation_results TEXT NOT NULL DEFAULT '[]',
+        commit_sha TEXT, pr_number INTEGER, pr_url TEXT, checks_status TEXT,
+        mergeability TEXT, approval_required INTEGER NOT NULL DEFAULT 1,
+        error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+    return conn
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _git(root: Path, *args: str, check: bool = True) -> str:
+    proc = subprocess.run(["git", "-C", str(root), *args], text=True,
+                          capture_output=True, check=False)
+    output = (proc.stdout or "").strip()
+    if check and proc.returncode:
+        raise RuntimeError(f"git {' '.join(args)} failed: {(proc.stderr or output).strip()[:500]}")
+    return output
+
+
+def _gh(*args: str, check: bool = True) -> str:
+    proc = subprocess.run(["gh", *args], text=True, capture_output=True, check=False)
+    output = (proc.stdout or "").strip()
+    if check and proc.returncode:
+        raise RuntimeError(f"gh {' '.join(args)} failed: {(proc.stderr or output).strip()[:500]}")
+    return output
+
+
+def _dirty_paths(lines: Iterable[str]) -> tuple[str, ...]:
+    paths = []
+    for line in lines:
+        value = str(line)
+        if len(value) >= 3:
+            value = value[3:]
+        # Porcelain rename entries have ``old -> new``; protect both names.
+        paths.extend(part.strip() for part in value.split(" -> ") if part.strip())
+    return tuple(paths)
+
+
+def normalize_repository_root(value: str) -> Path:
+    if not value or not str(value).strip():
+        raise ValueError("repository root is required")
+    root = Path(value).expanduser().resolve(strict=False)
+    if not root.is_dir() or not (root / ".git").exists():
+        raise ValueError(f"not a Git worktree: {root}")
+    return root
+
+
+def parse_devops_request(value: str) -> dict[str, str]:
+    """Parse explicit binding fields from ``/outcome devops``.
+
+    Repository, base, and remote are never inferred. Quoted values preserve
+    Windows paths containing spaces; the remaining text is the request.
+    """
+    matches = list(re.finditer(r"(?:^|\s)(repo|base|branch|remote)=(\"[^\"]+\"|'[^']+'|[^\s]+)", value or "", re.I))
+    fields = {m.group(1).lower(): m.group(2).strip("\"'") for m in matches}
+    if not fields.get("repo") or not fields.get("base") or not fields.get("remote"):
+        raise ValueError("DevOps requires repo=, base=, and remote= bindings")
+    fields["request"] = re.sub(r"\s+", " ", re.sub(r"(?:^|\s)(repo|base|branch|remote)=(\"[^\"]+\"|'[^']+'|[^\s]+)", " ", value or "", flags=re.I)).strip()
+    if not fields["request"]:
+        raise ValueError("DevOps request is required")
+    fields["branch"] = fields.get("branch") or safe_branch_name(fields["request"])
+    return fields
+
+
+def safe_branch_name(text: str) -> str:
+    value = re.sub(r"[^a-zA-Z0-9._/-]+", "-", (text or "").strip().lower())
+    value = value.strip("-/.\\")
+    value = re.sub(r"-{2,}", "-", value)
+    if not value:
+        value = "devops-change"
+    value = value[:60]
+    return f"feat/hermes-{value}" if not value.startswith(("feat/", "fix/", "chore/")) else value
+
+
+@dataclass(frozen=True)
+class Preflight:
+    root: str
+    branch: str
+    remote: str
+    dirty_files: tuple[str, ...]
+
+
+def preflight(root: str, *, remote: str = "origin") -> Preflight:
+    path = normalize_repository_root(root)
+    branch = _git(path, "branch", "--show-current")
+    dirty = _dirty_paths(_git(path, "status", "--porcelain", "--untracked-files=all", check=True).splitlines())
+    remotes = _git(path, "remote", "get-url", remote)
+    return Preflight(str(path), branch, remotes, dirty)
+
+
+class DevOpsStore:
+    def create(self, *, session_key: str, chat_id: str, project_name: str, repository_root: str,
+               remote: str, base_branch: str, working_branch: str, request: str) -> dict[str, Any]:
+        root = normalize_repository_root(repository_root)
+        record = (f"dev_{uuid.uuid4().hex}", session_key, str(chat_id), project_name,
+                  str(root), remote, base_branch, working_branch, request, "PLANNING", "[]", "[]", "[]",
+                  None, None, None, "pending", "unknown", 1, None, _now(), _now())
+        with _connect() as conn:
+            conn.execute("INSERT INTO telegram_devops_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
+        return self.get(record[0])  # type: ignore[return-value]
+
+    def get(self, outcome_id: str) -> Optional[dict[str, Any]]:
+        with _connect() as conn:
+            row = conn.execute("SELECT * FROM telegram_devops_outcomes WHERE outcome_id=?", (outcome_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update(self, outcome_id: str, status: str, **fields: Any) -> None:
+        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch"}
+        fields = {k: v for k, v in fields.items() if k in allowed}
+        fields["status"], fields["updated_at"] = status, _now()
+        with _connect() as conn:
+            assignments = ",".join(f"{k}=?" for k in fields)
+            conn.execute(f"UPDATE telegram_devops_outcomes SET {assignments} WHERE outcome_id=?", (*fields.values(), outcome_id))
+
+    def active_for_session(self, session_key: str) -> Optional[dict[str, Any]]:
+        with _connect() as conn:
+            row = conn.execute("SELECT * FROM telegram_devops_outcomes WHERE session_key=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED') ORDER BY updated_at DESC LIMIT 1", (session_key,)).fetchone()
+            return dict(row) if row else None
+
+    def cancel(self, outcome_id: str) -> bool:
+        with _connect() as conn:
+            return conn.execute("UPDATE telegram_devops_outcomes SET status='CANCELLED', updated_at=? WHERE outcome_id=? AND status NOT IN ('COMPLETED','FAILED','CANCELLED')", (_now(), outcome_id)).rowcount == 1
+
+
+class DevOpsEngine:
+    def __init__(self, store: Optional[DevOpsStore] = None):
+        self.store = store or DevOpsStore()
+
+    def bind_and_preflight(self, outcome_id: str) -> Preflight:
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        result = preflight(row["repository_root"], remote=row["remote"])
+        self.store.update(outcome_id, "PLANNING", dirty_snapshot=json.dumps(list(result.dirty_files)))
+        if result.dirty_files:
+            self.store.update(outcome_id, "BLOCKED", error_message="Unrelated dirty worktree changes require review")
+            raise RuntimeError("repository has unrelated dirty changes")
+        return result
+
+    def create_or_resume_branch(self, outcome_id: str) -> str:
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        root = Path(row["repository_root"])
+        branch = row["working_branch"]
+        current = _git(root, "branch", "--show-current")
+        if current == branch:
+            return branch
+        existing = _git(root, "branch", "--list", branch)
+        if existing:
+            self.store.update(outcome_id, "BLOCKED", error_message="Working branch already exists and is not checked out")
+            raise RuntimeError("refusing to reuse an existing branch unexpectedly")
+        if _git(root, "status", "--porcelain", "--untracked-files=all"):
+            raise RuntimeError("dirty worktree; branch creation refused")
+        _git(root, "switch", "-c", branch, row["base_branch"])
+        self.store.update(outcome_id, "IMPLEMENTING")
+        return branch
+
+    def record_validation(self, outcome_id: str, commands: Iterable[str], results: Iterable[dict[str, Any]]) -> None:
+        values = list(results)
+        self.store.update(outcome_id, "VALIDATING", validation_commands=json.dumps(list(commands)), validation_results=json.dumps(values))
+        if not values or any(not bool(item.get("passed")) for item in values):
+            self.store.update(outcome_id, "BLOCKED", error_message="Required validation failed")
+            raise RuntimeError("required validation failed")
+
+    def commit_owned(self, outcome_id: str, paths: Iterable[str], message: str) -> str:
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        root = Path(row["repository_root"])
+        dirty_before = set(json.loads(row["dirty_snapshot"] or "[]"))
+        selected = []
+        for relative in paths:
+            candidate = (root / relative).resolve(strict=False)
+            try:
+                relative_path = candidate.relative_to(root).as_posix()
+            except ValueError as exc:
+                raise PermissionError("commit path is outside bound repository") from exc
+            if relative_path in dirty_before:
+                raise RuntimeError("refusing to include pre-existing unrelated change")
+            if candidate.exists():
+                selected.append(relative_path)
+        if not selected:
+            raise RuntimeError("no outcome-owned files to commit")
+        _git(root, "add", "--", *selected)
+        _git(root, "commit", "-m", message[:120])
+        sha = _git(root, "rev-parse", "HEAD")
+        self.store.update(outcome_id, "COMMITTING", commit_sha=sha)
+        return sha
+
+    def push(self, outcome_id: str) -> str:
+        row = self.store.get(outcome_id)
+        if not row or not row.get("commit_sha"):
+            raise ValueError("nothing committed for DevOps outcome")
+        root = Path(row["repository_root"])
+        try:
+            _git(root, "push", "-u", row["remote"], row["working_branch"])
+        except RuntimeError as exc:
+            self.store.update(outcome_id, "BLOCKED", error_message=str(exc))
+            raise
+        self.store.update(outcome_id, "PUSHING")
+        return row["working_branch"]
+
+    def open_pr(self, outcome_id: str, *, title: str, body: str) -> dict[str, Any]:
+        row = self.store.get(outcome_id)
+        if not row:
+            raise ValueError("unknown DevOps outcome")
+        existing = _gh("pr", "list", "--head", row["working_branch"], "--json", "number,url,state", check=False)
+        parsed = json.loads(existing or "[]")
+        if parsed:
+            pr = parsed[0]
+        else:
+            try:
+                raw = _gh("pr", "create", "--base", row["base_branch"], "--head", row["working_branch"], "--title", title[:120], "--body", body[:4000])
+            except RuntimeError as exc:
+                self.store.update(outcome_id, "BLOCKED", error_message=str(exc))
+                raise
+            pr = {"number": int(re.search(r"/(\d+)$", raw).group(1)), "url": raw, "state": "OPEN"}
+        self.store.update(outcome_id, "PR_OPEN", pr_number=pr["number"], pr_url=pr.get("url"))
+        return pr
+
+    def inspect_checks(self, outcome_id: str) -> dict[str, Any]:
+        row = self.store.get(outcome_id)
+        if not row or not row.get("pr_number"):
+            raise ValueError("PR is not open")
+        raw = _gh("pr", "checks", str(row["pr_number"]), "--json", "state", check=False)
+        checks = json.loads(raw or "[]")
+        states = {str(item.get("state", "")).upper() for item in checks}
+        status = "FAIL" if states & {"FAILURE", "ERROR", "CANCELLED"} else "PASS" if states and states <= {"SUCCESS", "SKIPPED"} else "PENDING"
+        next_state = "WAITING_FOR_CHECKS" if status == "PENDING" else "BLOCKED" if status in {"FAIL", "CANCELLED"} else "PR_OPEN"
+        self.store.update(outcome_id, next_state, checks_status=status, error_message=None if status == "PASS" else f"Checks: {status}")
+        return {"status": status, "checks": checks}
+
+    def request_merge_approval(self, outcome_id: str) -> dict[str, Any]:
+        row = self.store.get(outcome_id)
+        if not row or not row.get("pr_number"):
+            raise ValueError("PR is not open")
+        self.store.update(outcome_id, "WAITING_FOR_APPROVAL", mergeability=row.get("mergeability") or "unknown")
+        return self.store.get(outcome_id)  # type: ignore[return-value]
+
+    def merge_after_approval(self, outcome_id: str) -> None:
+        row = self.store.get(outcome_id)
+        if not row or row.get("status") != "WAITING_FOR_APPROVAL" or not row.get("pr_number"):
+            raise PermissionError("merge requires explicit approval; automatic merge is disabled")
+        if row.get("checks_status") != "PASS":
+            raise PermissionError("merge requires passing checks")
+        if str(row.get("mergeability") or "").upper() in {"CONFLICTING", "CONFLICT", "BLOCKED"}:
+            raise PermissionError("merge is blocked by PR conflict or policy")
+        _gh("pr", "merge", str(row["pr_number"]), "--merge")
+        self.store.update(outcome_id, "COMPLETED")
+
+    def deploy_after_approval(self, outcome_id: str) -> None:
+        raise PermissionError("deploy is a separate approval-gated operation")

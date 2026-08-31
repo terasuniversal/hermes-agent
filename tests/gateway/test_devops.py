@@ -1,0 +1,94 @@
+import pytest
+
+from gateway import devops
+
+
+def test_safe_branch_name_is_bounded_and_descriptive():
+    value = devops.safe_branch_name("Add login / RBAC: review")
+    assert value.startswith("feat/")
+    assert len(value) <= 66
+    assert " " not in value
+
+
+def test_parse_devops_requires_explicit_bindings_and_preserves_request():
+    parsed = devops.parse_devops_request('repo="C:\\work\\demo project" base=main remote=origin add docs')
+    assert parsed["repo"] == "C:\\work\\demo project"
+    assert parsed["base"] == "main"
+    assert parsed["remote"] == "origin"
+    assert parsed["request"] == "add docs"
+    assert parsed["branch"].startswith("feat/hermes-")
+
+
+def test_parse_devops_refuses_ambient_binding():
+    with pytest.raises(ValueError):
+        devops.parse_devops_request("add docs")
+
+
+def test_preflight_binds_real_repo_and_reports_clean(tmp_path):
+    devops._git(tmp_path, "init")
+    devops._git(tmp_path, "config", "user.email", "test@example.invalid")
+    devops._git(tmp_path, "config", "user.name", "Hermes Test")
+    devops._git(tmp_path, "remote", "add", "origin", "https://example.invalid/hermes.git")
+    result = devops.preflight(str(tmp_path))
+    assert result.root == str(tmp_path.resolve())
+    assert result.remote.endswith("hermes.git")
+    assert result.dirty_files == ()
+
+
+def test_porcelain_dirty_paths_drop_status_prefixes():
+    assert devops._dirty_paths([" M unrelated.txt", "?? new.txt"]) == ("unrelated.txt", "new.txt")
+
+
+def test_commit_owned_rejects_outside_root(monkeypatch, tmp_path):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "repository_root": str(tmp_path), "dirty_snapshot": "[]"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    engine = devops.DevOpsEngine(store)
+    with pytest.raises(PermissionError):
+        engine.commit_owned("x", ["../outside.txt"], "bad")
+
+
+def test_dirty_preflight_blocks_without_mutation(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "repository_root": "C:/repo", "remote": "origin"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    monkeypatch.setattr(devops, "preflight", lambda *a, **k: devops.Preflight("C:/repo", "main", "url", (" M user.txt",)))
+    updated = []
+    monkeypatch.setattr(store, "update", lambda *a, **k: updated.append((a, k)))
+    with pytest.raises(RuntimeError, match="unrelated"):
+        devops.DevOpsEngine(store).bind_and_preflight("x")
+    assert updated[-1][0][1] == "BLOCKED"
+
+
+def test_merge_and_deploy_are_never_implicit():
+    engine = devops.DevOpsEngine()
+    with pytest.raises(PermissionError):
+        engine.merge_after_approval("x")
+    with pytest.raises(PermissionError):
+        engine.deploy_after_approval("x")
+
+
+def test_merge_requires_waiting_approval_then_uses_explicit_gh_call(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "status": "WAITING_FOR_APPROVAL", "pr_number": 12, "checks_status": "PASS", "mergeability": "MERGEABLE"}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    calls = []
+    monkeypatch.setattr(devops, "_gh", lambda *args, **kwargs: calls.append(args) or "")
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: calls.append(("update", args, kwargs)))
+    devops.DevOpsEngine(store).merge_after_approval("x")
+    assert ("pr", "merge", "12", "--merge") in calls
+    assert any(call[0] == "update" and call[1][1] == "COMPLETED" for call in calls if isinstance(call, tuple) and call and call[0] == "update")
+
+
+def test_checks_classify_pending_pass_and_fail(monkeypatch):
+    store = devops.DevOpsStore()
+    row = {"outcome_id": "x", "pr_number": 12}
+    monkeypatch.setattr(store, "get", lambda _: row)
+    seen = []
+    monkeypatch.setattr(store, "update", lambda *a, **k: seen.append(k))
+    values = iter(("[{\"state\":\"PENDING\"}]", "[{\"state\":\"SUCCESS\"}]", "[{\"state\":\"FAILURE\"}]"))
+    monkeypatch.setattr(devops, "_gh", lambda *a, **k: next(values))
+    engine = devops.DevOpsEngine(store)
+    assert engine.inspect_checks("x")["status"] == "PENDING"
+    assert engine.inspect_checks("x")["status"] == "PASS"
+    assert engine.inspect_checks("x")["status"] == "FAIL"

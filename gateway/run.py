@@ -30195,14 +30195,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     async def _handle_outcome_command(self, event):
         from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request
+        from gateway.devops import DevOpsEngine, DevOpsStore
         source = event.source
         key = self._session_key_for_source(source)
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
         args = event.get_command_args().strip()
+        if args.lower().startswith("devops"):
+            return await self._handle_devops_request(args[len("devops"):].strip(), source, key)
         outcome = await asyncio.to_thread(store.get_active, key)
+        devops_store = DevOpsStore()
+        devops_outcome = await asyncio.to_thread(devops_store.active_for_session, key)
         if not args or args.lower() == "status":
             if not outcome:
+                if devops_outcome:
+                    return (f"Project: {devops_outcome['project_name']}\n"
+                            f"Branch: {devops_outcome['working_branch']}\n"
+                            f"GitHub: {devops_outcome['status']}\n"
+                            f"PR: {devops_outcome.get('pr_number') or 'not opened'}")
                 return "No active outcome."
             done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
             tasks = await asyncio.to_thread(store.tasks, outcome["outcome_id"])
@@ -30218,11 +30228,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 route = f"\nCurrent: {current['title']}\nRisk: {str(current.get('risk_level') or 'low').upper()}\nRoute: {current.get('provider') or current.get('route')}"
             return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}{route}"
         if args.lower() == "cancel":
-            if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):
+            if outcome:
+                cancelled = await asyncio.to_thread(store.cancel, outcome["outcome_id"])
+            elif devops_outcome:
+                cancelled = await asyncio.to_thread(devops_store.cancel, devops_outcome["outcome_id"])
+            else:
+                cancelled = False
+            if not cancelled:
                 return "No active outcome to cancel."
-            return f"Cancelled outcome {outcome['outcome_id']}."
+            cancelled_id = (outcome or devops_outcome)["outcome_id"]
+            return f"Cancelled outcome {cancelled_id}."
         if args.lower() in ("resume", "approve"):
             if not outcome:
+                if args.lower() == "approve" and devops_outcome:
+                    if devops_outcome["status"] != "WAITING_FOR_APPROVAL":
+                        return "DevOps outcome is not waiting for merge approval."
+                    await asyncio.to_thread(DevOpsEngine(devops_store).merge_after_approval, devops_outcome["outcome_id"])
+                    return f"Merged PR #{devops_outcome['pr_number']}."
                 return "No resumable outcome."
             changed = await asyncio.to_thread(store.approve if args.lower() == "approve" else store.resume, outcome["outcome_id"])
             if not changed:
@@ -30230,6 +30252,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._schedule_outcome_run(outcome["outcome_id"], source)
             return f"Outcome resumed: {outcome['outcome_id']}."
         return await self._handle_outcome_request(event, args, source, key)
+
+    async def _handle_devops_request(self, args: str, source, session_key: str) -> str:
+        from gateway.devops import DevOpsEngine, DevOpsStore, parse_devops_request
+        try:
+            store = DevOpsStore()
+            existing = await asyncio.to_thread(store.active_for_session, session_key)
+            if existing and args.lower() in {"status", "checks", "merge"}:
+                engine = DevOpsEngine(store)
+                if args.lower() == "checks":
+                    checks = await asyncio.to_thread(engine.inspect_checks, existing["outcome_id"])
+                    return f"PR #{existing['pr_number']} checks: {checks['status']}"
+                if args.lower() == "merge":
+                    await asyncio.to_thread(engine.request_merge_approval, existing["outcome_id"])
+                    return f"PR #{existing['pr_number']} ready. Checks: {existing.get('checks_status') or 'PENDING'}. Approval required to merge."
+                return f"Project: {existing['project_name']}\nBranch: {existing['working_branch']}\nGitHub: {existing['status']}\nPR: {existing.get('pr_number') or 'not opened'}"
+            binding = parse_devops_request(args)
+            outcome = await asyncio.to_thread(
+                store.create, session_key=session_key, chat_id=str(source.chat_id),
+                project_name=Path(binding["repo"]).name,
+                repository_root=binding["repo"], remote=binding["remote"],
+                base_branch=binding["base"], working_branch=binding["branch"],
+                request=binding["request"],
+            )
+            engine = DevOpsEngine(store)
+            await asyncio.to_thread(engine.bind_and_preflight, outcome["outcome_id"])
+            await asyncio.to_thread(engine.create_or_resume_branch, outcome["outcome_id"])
+            return (f"DevOps outcome {outcome['outcome_id']} ready.\n"
+                    f"Project: {Path(binding['repo']).name}\n"
+                    f"Branch: {binding['branch']}\n"
+                    "Next: validate, commit, push, and open PR are explicit workflow steps.")
+        except (ValueError, RuntimeError) as exc:
+            return f"DevOps blocked: {str(exc)[:300]}"
 
     def _schedule_outcome_run(self, outcome_id: str, source) -> None:
         running = getattr(self, "_outcome_tasks", None)
