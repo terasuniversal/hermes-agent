@@ -30205,13 +30205,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not outcome:
                 return "No active outcome."
             done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
-            total = len(await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
+            tasks = await asyncio.to_thread(store.tasks, outcome["outcome_id"])
+            total = len(tasks)
             reason = ""
             if outcome["status"] == "WAITING_FOR_USER":
                 reason = "\nReason: Project required"
             elif outcome["status"] == "WAITING_FOR_APPROVAL":
                 reason = "\nReason: Destructive operation requires approval"
-            return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}"
+            current = next((t for t in tasks if t["task_id"] == outcome.get("current_task_id")), None)
+            route = ""
+            if current and (current.get("provider") or current.get("route")):
+                route = f"\nCurrent: {current['title']}\nRisk: {str(current.get('risk_level') or 'low').upper()}\nRoute: {current.get('provider') or current.get('route')}"
+            return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}{route}"
         if args.lower() == "cancel":
             if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):
                 return "No active outcome to cancel."
@@ -30244,6 +30249,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
+        from gateway.smart_routing import choose_route
 
         if is_simple_outcome_request((store.get(outcome_id) or {}).get("original_request", "")):
             def execute(child, outcome):
@@ -30273,7 +30279,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return asyncio.run(_child_turn())
 
         try:
-            result = await asyncio.to_thread(OutcomeEngine(store, execute).run, outcome_id)
+            result = await asyncio.to_thread(OutcomeEngine(store, execute, router=choose_route).run, outcome_id)
         except asyncio.CancelledError:
             store.fail(outcome_id, "Outcome execution interrupted")
             raise

@@ -52,6 +52,10 @@ def _connect() -> sqlite3.Connection:
                  "risk_level TEXT NOT NULL DEFAULT 'low', route TEXT NOT NULL DEFAULT 'openai-codex', "
                  "provider TEXT, model TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, result_summary TEXT, "
                  "error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, started_at REAL, completed_at REAL)")
+    task_columns = {row[1] for row in conn.execute("PRAGMA table_info(telegram_outcome_tasks)")}
+    for name, definition in (("route_reason", "TEXT"), ("fallback_policy", "TEXT"), ("approval_required", "INTEGER NOT NULL DEFAULT 0"), ("route_decided_at", "REAL")):
+        if name not in task_columns:
+            conn.execute(f"ALTER TABLE telegram_outcome_tasks ADD COLUMN {name} {definition}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_outcomes_session ON telegram_outcomes(session_key, status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_outcome_tasks ON telegram_outcome_tasks(outcome_id, ordinal)")
     return conn
@@ -238,7 +242,7 @@ class OutcomeStore:
                          (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None, json.dumps(expected_artifacts(request)), "[]"))
             if project_root:
                 for i, item in enumerate(build_plan(request)):
-                    conn.execute("INSERT INTO telegram_outcome_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    conn.execute("INSERT INTO telegram_outcome_tasks (task_id,outcome_id,ordinal,title,objective,status,dependencies,risk_level,route,provider,model,attempt_count,result_summary,error_message,created_at,updated_at,started_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                  (f"{oid}_t{i+1}", oid, i, item["title"], item["objective"], "READY" if i == 0 else "BLOCKED", json.dumps(item.get("dependencies", [])), item.get("risk_level", "low"), "openai-codex", provider, model, 0, None, None, now, now, None, None))
         return self.get(oid)  # type: ignore[return-value]
 
@@ -281,7 +285,7 @@ class OutcomeStore:
         with _LOCK, _connect() as conn:
             conn.execute("UPDATE telegram_outcomes SET project_name=?, project_root=?, clarification_question=NULL, status='READY', updated_at=? WHERE outcome_id=? AND status='WAITING_FOR_USER'", (project, project_root, _now(), outcome_id))
             for i, item in enumerate(build_plan(outcome["original_request"])):
-                conn.execute("INSERT OR IGNORE INTO telegram_outcome_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{outcome_id}_t{i+1}", outcome_id, i, item["title"], item["objective"], "READY" if i == 0 else "BLOCKED", json.dumps(item.get("dependencies", [])), item.get("risk_level", "low"), "openai-codex", outcome.get("provider"), outcome.get("model"), 0, None, None, _now(), _now(), None, None))
+                conn.execute("INSERT OR IGNORE INTO telegram_outcome_tasks (task_id,outcome_id,ordinal,title,objective,status,dependencies,risk_level,route,provider,model,attempt_count,result_summary,error_message,created_at,updated_at,started_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{outcome_id}_t{i+1}", outcome_id, i, item["title"], item["objective"], "READY" if i == 0 else "BLOCKED", json.dumps(item.get("dependencies", [])), item.get("risk_level", "low"), "openai-codex", outcome.get("provider"), outcome.get("model"), 0, None, None, _now(), _now(), None, None))
         return self.get(outcome_id)  # type: ignore[return-value]
 
     def claim_next(self, outcome_id: str) -> Optional[dict[str, Any]]:
@@ -307,6 +311,10 @@ class OutcomeStore:
             row = conn.execute("SELECT outcome_id FROM telegram_outcome_tasks WHERE task_id=?", (task_id,)).fetchone()
             if row:
                 conn.execute("UPDATE telegram_outcome_tasks SET status='READY', updated_at=? WHERE outcome_id=? AND status='BLOCKED' AND NOT EXISTS (SELECT 1 FROM telegram_outcome_tasks d WHERE d.outcome_id=telegram_outcome_tasks.outcome_id AND d.ordinal < telegram_outcome_tasks.ordinal AND d.status != 'COMPLETED')", (_now(), row[0]))
+
+    def set_route(self, task_id: str, decision: Any) -> None:
+        with _LOCK, _connect() as conn:
+            conn.execute("UPDATE telegram_outcome_tasks SET risk_level=?, route=?, provider=?, model=?, route_reason=?, fallback_policy=?, approval_required=?, route_decided_at=?, updated_at=? WHERE task_id=? AND status='RUNNING'", (decision.risk_level.lower(), decision.route, decision.provider, decision.model, decision.reason, decision.fallback_policy, int(decision.approval_required), decision.decided_at, _now(), task_id))
 
     def retry_task(self, task_id: str, error: str) -> bool:
         """Return a failed child to READY at most once (two attempts total)."""
@@ -358,9 +366,10 @@ class OutcomeStore:
 
 
 class OutcomeEngine:
-    def __init__(self, store: Optional[OutcomeStore] = None, executor: Optional[Callable[[dict[str, Any], dict[str, Any]], Any]] = None):
+    def __init__(self, store: Optional[OutcomeStore] = None, executor: Optional[Callable[[dict[str, Any], dict[str, Any]], Any]] = None, router: Optional[Callable[[dict[str, Any]], Any]] = None):
         self.store = store or OutcomeStore()
         self.executor = executor
+        self.router = router
 
     def run(self, outcome_id: str) -> dict[str, Any]:
         outcome = self.store.get(outcome_id)
@@ -374,6 +383,13 @@ class OutcomeEngine:
             if not task:
                 self.store.finish_if_done(outcome_id, "All planned tasks completed.")
                 return self.store.get(outcome_id)  # type: ignore[return-value]
+            if self.router:
+                decision = self.router(task)
+                self.store.set_route(task["task_id"], decision)
+                task.update({"risk_level": decision.risk_level.lower(), "route": decision.route, "provider": decision.provider, "model": decision.model})
+                if decision.route == "blocked":
+                    self.store.set_status(outcome_id, "PAUSED", error_message=decision.reason)
+                    return self.store.get(outcome_id)  # type: ignore[return-value]
             if task["risk_level"] in ("high", "critical"):
                 self.store.set_status(outcome_id, "WAITING_FOR_APPROVAL", approval_reason=task["objective"])
                 return self.store.get(outcome_id)  # type: ignore[return-value]
