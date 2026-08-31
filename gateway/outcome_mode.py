@@ -89,6 +89,16 @@ def extract_project(text: str) -> Optional[str]:
     return value or None
 
 
+def resolve_unique_project(name: str, known_projects: list[dict[str, str]]) -> Optional[dict[str, str]]:
+    """Resolve a name only when exactly one durable/configured match exists."""
+    needle = (name or "").strip().casefold()
+    matches = [item for item in known_projects if needle in {
+        str(item.get("name", "")).casefold(),
+        Path(str(item.get("root", ""))).name.casefold(),
+    }]
+    return matches[0] if len(matches) == 1 else None
+
+
 def expected_artifacts(request: str) -> list[str]:
     value = (request or "").lower()
     expected = []
@@ -194,12 +204,12 @@ class OutcomeStore:
                provider: str = "openai-codex", model: str = "") -> dict[str, Any]:
         project_root = normalize_project_root(project_root)
         oid, now = f"out_{uuid.uuid4().hex}", _now()
-        status = "WAITING_FOR_USER" if not project_name else "READY"
-        question = "Which project or workspace should I use for this outcome?" if not project_name else None
+        status = "READY" if project_root else "WAITING_FOR_USER"
+        question = "Which project should I use? Send the project name or full path." if not project_root else None
         with _LOCK, _connect() as conn:
             conn.execute("INSERT INTO telegram_outcomes (outcome_id,platform,chat_id,thread_id,session_key,user_id,project_name,project_root,repository,original_request,normalized_goal,status,current_task_id,completion_summary,error_message,clarification_question,approval_reason,provider,model,delivery_status,delivery_attempts,created_at,updated_at,completed_at,expected_artifacts,verified_artifacts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                          (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None, json.dumps(expected_artifacts(request)), "[]"))
-            if project_name:
+            if project_root:
                 for i, item in enumerate(build_plan(request)):
                     conn.execute("INSERT INTO telegram_outcome_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                  (f"{oid}_t{i+1}", oid, i, item["title"], item["objective"], "READY" if i == 0 else "BLOCKED", json.dumps(item.get("dependencies", [])), item.get("risk_level", "low"), "openai-codex", provider, model, 0, None, None, now, now, None, None))
@@ -233,8 +243,16 @@ class OutcomeStore:
         if not outcome or outcome["status"] != "WAITING_FOR_USER":
             raise ValueError("outcome is not waiting for user")
         project = answer.strip()
+        project_root = None
+        if re.match(r"^[A-Za-z]:[\\/]", project) or project.startswith("/"):
+            project_root = ensure_project_root(project, outcome["original_request"])
+            project = Path(project_root).name
+        else:
+            # A bare name is accepted only by the gateway's unique-project
+            # resolver; the store itself never guesses from ambient cwd.
+            return self.get(outcome_id)  # remain WAITING_FOR_USER
         with _LOCK, _connect() as conn:
-            conn.execute("UPDATE telegram_outcomes SET project_name=?, clarification_question=NULL, status='READY', updated_at=? WHERE outcome_id=? AND status='WAITING_FOR_USER'", (project, _now(), outcome_id))
+            conn.execute("UPDATE telegram_outcomes SET project_name=?, project_root=?, clarification_question=NULL, status='READY', updated_at=? WHERE outcome_id=? AND status='WAITING_FOR_USER'", (project, project_root, _now(), outcome_id))
             for i, item in enumerate(build_plan(outcome["original_request"])):
                 conn.execute("INSERT OR IGNORE INTO telegram_outcome_tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"{outcome_id}_t{i+1}", outcome_id, i, item["title"], item["objective"], "READY" if i == 0 else "BLOCKED", json.dumps(item.get("dependencies", [])), item.get("risk_level", "low"), "openai-codex", outcome.get("provider"), outcome.get("model"), 0, None, None, _now(), _now(), None, None))
         return self.get(outcome_id)  # type: ignore[return-value]

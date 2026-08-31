@@ -22380,7 +22380,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # V3 outcome orchestration is deliberately after the image router so
         # image requests remain provider-only, and before the coding-risk
         # router so an outcome owns its ordered child tasks.
-        from gateway.outcome_mode import is_outcome_request
+        from gateway.outcome_mode import is_outcome_request, resolve_unique_project
         _outcome_store = getattr(self, "_outcome_store", None)
         if _outcome_store is None:
             from gateway.outcome_mode import OutcomeStore
@@ -22388,7 +22388,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _waiting_outcome = await asyncio.to_thread(_outcome_store.get_active, session_key)
         if (_waiting_outcome and _waiting_outcome.get("status") == "WAITING_FOR_USER"
                 and event.message_type == MessageType.TEXT):
-            _outcome_store.attach_answer(_waiting_outcome["outcome_id"], message_text)
+            _answer = message_text.strip()
+            if not (":" in _answer or "\\" in _answer or _answer.startswith("/")):
+                _match = resolve_unique_project(_answer, getattr(self, "_outcome_known_projects", []))
+                if not _match:
+                    return "Which project should I use? Send the project name or full path."
+                _answer = _match["root"]
+            _outcome_store.attach_answer(_waiting_outcome["outcome_id"], _answer)
             self._schedule_outcome_run(_waiting_outcome["outcome_id"], source)
             return None
         if is_outcome_request(message_text):
@@ -30159,7 +30165,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     # ------------------------------------------------------------------
 
     async def _handle_outcome_request(self, event, message_text: str, source, session_key: str):
-        from gateway.outcome_mode import OutcomeEngine, OutcomeStore, ensure_project_root, extract_project
+        from gateway.outcome_mode import (OutcomeStore, ensure_project_root,
+                                           extract_project, resolve_unique_project)
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
         project = extract_project(message_text)
@@ -30168,6 +30175,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if project and (":" in project or "\\" in project or project.startswith("/")):
             project_root = ensure_project_root(project, message_text)
             project_name = Path(project_root).name
+        elif project:
+            match = resolve_unique_project(project, getattr(self, "_outcome_known_projects", []))
+            if match:
+                project_root = ensure_project_root(match["root"], message_text)
+                project_name = match.get("name") or Path(project_root).name
         outcome = await asyncio.to_thread(
             store.create, session_key=session_key, chat_id=source.chat_id,
             thread_id=getattr(source, "thread_id", None) or "", user_id=source.user_id,
@@ -30192,7 +30204,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return "No active outcome."
             done = sum(t["status"] == "COMPLETED" for t in await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
             total = len(await asyncio.to_thread(store.tasks, outcome["outcome_id"]))
-            return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}\nProgress: {done}/{total}"
+            reason = "\nReason: Project required" if outcome["status"] == "WAITING_FOR_USER" else ""
+            return f"Outcome: {outcome['normalized_goal'][:100]}\nStatus: {outcome['status']}{reason}\nProgress: {done}/{total}"
         if args.lower() == "cancel":
             if not outcome or not await asyncio.to_thread(store.cancel, outcome["outcome_id"]):
                 return "No active outcome."

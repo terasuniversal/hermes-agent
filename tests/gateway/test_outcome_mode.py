@@ -1,17 +1,22 @@
 from gateway.outcome_mode import (OutcomeEngine, OutcomeStore, assert_write_is_within_root,
                                    build_plan, ensure_project_root, extract_project,
                                    execute_simple_files, is_outcome_request,
-                                   is_simple_outcome_request)
+                                   is_simple_outcome_request, resolve_unique_project)
 
 
 def _store(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.outcome_mode.get_hermes_home", lambda: tmp_path)
-    return OutcomeStore()
+    store = OutcomeStore()
+    store._test_root = tmp_path / "bound"
+    store._test_root.mkdir()
+    return store
 
 
 def _create(store, project="Exam Trainer"):
+    root = getattr(store, "_test_root", None)
     return store.create(session_key="telegram:1", chat_id="1", thread_id="7", user_id="u",
                         request="Build an Exam Trainer module for Exam Trainer", project_name=project,
+                        project_root=str(root) if root and project else None,
                         provider="openai-codex", model="gpt-5.6-luna")
 
 
@@ -19,6 +24,13 @@ def test_request_detection_and_project_binding():
     assert is_outcome_request("Hermes, prepare the Exam Trainer module for trainer")
     assert extract_project("build a module for Exam Trainer") == "Exam Trainer"
     assert extract_project("build a module") is None
+
+
+def test_unique_project_resolution_and_ambiguous_name():
+    projects = [{"name": "Demo", "root": "C:/projects/demo"}, {"name": "Other", "root": "C:/projects/other"}]
+    assert resolve_unique_project("Demo", projects)["root"].endswith("demo")
+    assert resolve_unique_project("missing", projects) is None
+    assert resolve_unique_project("demo", projects + [{"name": "Demo", "root": "C:/other/demo"}]) is None
 
 
 def test_explicit_nonexistent_root_is_created_and_authoritative(tmp_path, monkeypatch):
@@ -88,8 +100,20 @@ def test_clarification_resume_same_outcome_and_no_duplicate_plan(tmp_path, monke
     store = _store(tmp_path, monkeypatch)
     pending = _create(store, project=None)
     assert pending["status"] == "WAITING_FOR_USER"
-    resumed = store.attach_answer(pending["outcome_id"], "Exam Trainer")
+    resumed = store.attach_answer(pending["outcome_id"], str(tmp_path / "Exam Trainer"))
     assert resumed["outcome_id"] == pending["outcome_id"]
+    assert len(store.tasks(pending["outcome_id"])) == 3
+
+
+def test_missing_project_has_no_child_tasks_until_full_path_answer(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    pending = store.create(session_key="missing", chat_id="1", thread_id="", user_id="u",
+                           request="Create a README and hello.txt for my new demo project",
+                           project_name="my new demo project")
+    assert pending["status"] == "WAITING_FOR_USER"
+    assert store.tasks(pending["outcome_id"]) == []
+    resumed = store.attach_answer(pending["outcome_id"], str(tmp_path / "new-demo"))
+    assert resumed["status"] == "READY"
     assert len(store.tasks(pending["outcome_id"])) == 3
 
 
