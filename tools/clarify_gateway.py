@@ -40,6 +40,16 @@ from typing import Callable, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+class ClarificationSuspended(Exception):
+    """Durable gateway clarification: the current agent turn must unwind."""
+
+    def __init__(self, clarify_id: str, question: str, session_key: str):
+        super().__init__(question)
+        self.clarify_id = clarify_id
+        self.question = question
+        self.session_key = session_key
+
+
 # =========================================================================
 # Module-level state
 # =========================================================================
@@ -55,6 +65,7 @@ class _ClarifyEntry:
     event: threading.Event = field(default_factory=threading.Event)
     response: Optional[str] = None
     awaiting_text: bool = False  # set when user picked "Other" or clarify is open-ended
+    on_resolve: Optional[Callable[[str], None]] = None
 
     def signature(self) -> Dict[str, object]:
         return {
@@ -83,6 +94,7 @@ def register(
     question: str,
     choices: Optional[List[str]],
     multi_select: bool = False,
+    on_resolve: Optional[Callable[[str], None]] = None,
 ) -> _ClarifyEntry:
     """Register a pending clarify request and return the entry.
 
@@ -97,6 +109,7 @@ def register(
         multi_select=bool(multi_select) and bool(choices),
         # Open-ended (no choices) → next message IS the response, no buttons needed.
         awaiting_text=not bool(choices),
+        on_resolve=on_resolve,
     )
     with _lock:
         _entries[clarify_id] = entry
@@ -173,7 +186,22 @@ def resolve_gateway_clarify(clarify_id: str, response: str) -> bool:
             return False
         entry.response = str(response) if response is not None else ""
         entry.event.set()
-        return True
+        callback = entry.on_resolve
+        value = entry.response
+    if callback is not None:
+        try:
+            callback(value)
+        except Exception:
+            logger.debug("Clarification resume callback failed", exc_info=True)
+    if callback is not None:
+        with _lock:
+            _entries.pop(clarify_id, None)
+            ids = _session_index.get(entry.session_key) or []
+            if clarify_id in ids:
+                ids.remove(clarify_id)
+            if not ids:
+                _session_index.pop(entry.session_key, None)
+    return True
 
 
 def get_pending_for_session(

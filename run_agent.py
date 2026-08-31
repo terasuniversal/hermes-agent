@@ -3308,6 +3308,20 @@ class AIAgent:
             if session_has_running_agent:
                 running_agent.interrupt(new_message.text)
         """
+        if hard_cancel:
+            runtime = getattr(self, "_task_runtime", None)
+            request_cancel = getattr(runtime, "request_cancel", None)
+            if callable(request_cancel):
+                try:
+                    request_cancel()
+                    clarify_id = getattr(runtime, "clarification", None)
+                    if clarify_id:
+                        from tools.clarify_gateway import resolve_gateway_clarify
+
+                        resolve_gateway_clarify(clarify_id, "[task cancelled]")
+                except Exception:
+                    logger.debug("task runtime cancellation request failed", exc_info=True)
+
         # A hard stop and redirect share one lock so /stop cannot race with an
         # accepted correction and accidentally turn itself into a retry.
         def _admit_hard_cancel() -> None:
@@ -4092,6 +4106,13 @@ class AIAgent:
         self._last_activity_ts = time.time()
         self._last_activity_desc = bound_activity_description(desc)
         self._last_activity_provenance = normalize_activity_provenance(provenance)
+        runtime = getattr(self, "_task_runtime", None)
+        mark_progress = getattr(runtime, "mark_progress", None)
+        if callable(mark_progress):
+            try:
+                mark_progress(desc)
+            except Exception:
+                logger.debug("task runtime progress update failed", exc_info=True)
         if os.environ.get("HERMES_KANBAN_TASK"):
             try:
                 from tools.kanban_tools import (

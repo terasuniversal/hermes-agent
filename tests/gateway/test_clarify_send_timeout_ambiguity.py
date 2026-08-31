@@ -17,7 +17,9 @@ today's teardown + sentinel behavior.
 import concurrent.futures
 from unittest.mock import MagicMock
 
-from gateway.run import _clarify_send_disposition, _clarify_send_then_wait
+from gateway.run import (
+    _clarify_send_disposition, _clarify_send_then_wait, _clarify_send_without_wait,
+)
 
 SENTINEL = "[clarify prompt could not be delivered]"
 
@@ -52,6 +54,16 @@ def test_successful_send_proceeds_to_wait():
         is None
     )
     clarify_mod.clear_session.assert_not_called()
+
+
+def test_durable_send_path_never_calls_wait_for_response():
+    fut = MagicMock()
+    fut.result.return_value = _Result(True)
+    clarify_mod = MagicMock()
+    assert _clarify_send_without_wait(
+        fut, session_key="sk", clarify_mod=clarify_mod
+    ) is None
+    clarify_mod.wait_for_response.assert_not_called()
 
 
 def test_definitive_error_result_tears_down_and_aborts():

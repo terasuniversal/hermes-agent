@@ -576,6 +576,10 @@ class GatewaySlashCommandsMixin:
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
         from gateway.run import _AGENT_PENDING_SENTINEL, _load_gateway_config, _resolve_gateway_model
+        from gateway.task_persistence import (
+            list_tasks_for_session, list_tasks_for_telegram_topic,
+        )
+        from gateway.session import build_telegram_topic_session_key
 
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
@@ -588,6 +592,49 @@ class GatewaySlashCommandsMixin:
         session_key = session_entry.session_key
         agent = self._running_agents.get(session_key)
         is_running = agent is not None and agent is not _AGENT_PENDING_SENTINEL
+
+        # The cached session agent can represent the user's default model
+        # while a durable Telegram task is routed to another provider. Read
+        # the active task row so /status reports the route actually in use.
+        active_task = None
+        try:
+            task_session_keys = [session_key]
+            if source.platform == Platform.TELEGRAM:
+                task_session_keys.append(
+                    build_telegram_topic_session_key(
+                        source.chat_id, getattr(source, "thread_id", None)
+                    )
+                )
+            task_rows = []
+            for task_session_key in dict.fromkeys(task_session_keys):
+                task_rows.extend(
+                    await asyncio.to_thread(list_tasks_for_session, task_session_key, 20)
+                )
+            if source.platform == Platform.TELEGRAM:
+                task_rows.extend(
+                    await asyncio.to_thread(
+                        list_tasks_for_telegram_topic,
+                        source.chat_id, getattr(source, "thread_id", None), 20,
+                    )
+                )
+            task_rows.sort(key=lambda row: row.get("updated_at") or 0, reverse=True)
+            active_task = next(
+                (
+                    row for row in task_rows
+                    if row.get("execution_status") in {
+                        "executing", "waiting_for_user", "resumable",
+                        "waiting_for_approval", "stalled",
+                    } or (
+                        row.get("approval_status") == "pending"
+                        and row.get("execution_status") not in {
+                            "executed", "failed", "rejected", "cancelled"
+                        }
+                    )
+                ),
+                None,
+            )
+        except Exception:
+            logger.debug("status: active task lookup failed", exc_info=True)
 
         # Count pending /queue follow-ups (slot + overflow).
         adapter = self.adapters.get(source.platform) if source else None
@@ -707,6 +754,19 @@ class GatewaySlashCommandsMixin:
             if isinstance(configured_context, int) and configured_context > 0:
                 context_total = configured_context
 
+        session_default_model = model_name
+        session_default_provider = provider_name
+
+        if active_task:
+            task_model = _clean_str(active_task.get("selected_model"))
+            task_provider = _clean_str(active_task.get("selected_provider"))
+            if task_model:
+                model_name = task_model
+            if task_provider:
+                provider_name = task_provider
+            base_url = ""
+            route_resolved = bool(model_name or provider_name)
+
         model_line = ""
         if model_name:
             if provider_name:
@@ -733,6 +793,54 @@ class GatewaySlashCommandsMixin:
         ]
         if title:
             lines.append(t("gateway.status.title", title=title))
+        if active_task:
+            lines.append(
+                "Session default: "
+                f"{session_default_model or '?'} "
+                f"({session_default_provider or '?'})"
+            )
+            lines.append(
+                "Active task: "
+                f"{active_task.get('task_id')} "
+                f"({active_task.get('execution_status')})"
+            )
+            lines.append("Task state: " + str(
+                "WAITING_FOR_USER" if active_task.get("execution_status") == "waiting_for_user"
+                else "WAITING_FOR_APPROVAL" if active_task.get("approval_status") == "pending"
+                else active_task.get("last_runtime_state") or active_task.get("execution_status") or "UNKNOWN"
+            ))
+            lines.append(
+                "Task ID: " + str(active_task.get("task_id") or "unknown")
+            )
+            lines.append(
+                "Active task route: "
+                f"{active_task.get('selected_provider')} / "
+                f"{active_task.get('selected_model')}"
+            )
+            try:
+                from tools.process_registry import process_registry
+
+                process_rows = [
+                    row for row in process_registry.list_sessions(
+                        task_id=str(active_task.get("task_id") or ""),
+                        session_key=(
+                            build_telegram_topic_session_key(
+                                source.chat_id, getattr(source, "thread_id", None)
+                            )
+                            if source.platform == Platform.TELEGRAM
+                            else session_key
+                        ),
+                    )
+                    if row.get("status") == "running"
+                ]
+                for process_row in process_rows:
+                    lines.append(
+                        "Process session: "
+                        f"{process_row.get('session_id')}"
+                    )
+                    lines.append("PID: " + str(process_row.get("pid") or "unknown"))
+            except Exception:
+                logger.debug("status: process ownership lookup failed", exc_info=True)
         lines.extend([
             t("gateway.status.created", timestamp=session_entry.created_at.strftime('%Y-%m-%d %H:%M')),
             t("gateway.status.last_activity", timestamp=session_entry.updated_at.strftime('%Y-%m-%d %H:%M')),
@@ -1451,6 +1559,7 @@ class GatewaySlashCommandsMixin:
             logger.info("STOP (pending) for session %s — sentinel cleared", session_key)
             return EphemeralReply(t("gateway.stop.stopped_pending"))
         if agent:
+            await self._cancel_active_telegram_task(session_key, source, agent)
             # Force-clean the session lock so a truly hung agent doesn't
             # keep it locked forever.
             await self._interrupt_and_clear_session(
@@ -1460,6 +1569,14 @@ class GatewaySlashCommandsMixin:
                 invalidation_reason="stop_command_handler",
             )
             return EphemeralReply(t("gateway.stop.stopped"))
+
+        # The outer Telegram worker may already have released its agent slot
+        # while a durable task/process remains active. Resolve that work before
+        # declaring the session idle; /cancel is an alias of /stop and must
+        # behave identically on this path.
+        if source.platform == Platform.TELEGRAM:
+            if await self._cancel_active_telegram_task(session_key, source):
+                return EphemeralReply(t("gateway.stop.stopped"))
 
         # No run under the caller's own session key.  In a per-user thread
         # (thread_sessions_per_user=True) each participant is isolated even

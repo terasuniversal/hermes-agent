@@ -39,7 +39,9 @@ import site
 import sys
 import signal
 import threading
+import types
 import time
+import uuid
 import traceback
 from collections import OrderedDict
 from contextvars import Context, copy_context
@@ -63,6 +65,7 @@ from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.compaction_display import project_compaction_message_for_display
 from agent.i18n import t
 from agent.interrupt_compat import request_hard_interrupt
+from agent.session_activity import ActivityProvenance
 from agent.turn_context import (
     compression_made_progress,
 )
@@ -988,6 +991,11 @@ def _clarify_send_then_wait(fut, *, clarify_id: str, session_key: str, clarify_m
         # Timeout or session-boundary cancellation
         return f"[user did not respond within {int(timeout / 60)}m]"
     return response
+
+
+def _clarify_send_without_wait(fut, *, session_key: str, clarify_mod) -> Optional[str]:
+    """Send a durable gateway clarification without pinning its worker."""
+    return _clarify_send_disposition(fut, session_key=session_key, clarify_mod=clarify_mod)
 
 
 def _resolve_progress_thread_id(
@@ -2169,6 +2177,32 @@ def _current_max_iterations() -> int:
     _reload_runtime_env_preserving_config_authority()
     from hermes_cli.config import resolve_turn_limit as _resolve_turn_limit
     return _resolve_turn_limit(os.getenv("HERMES_MAX_ITERATIONS"))
+
+
+def _gateway_max_iterations(source: Any, user_config: Optional[dict] = None) -> int:
+    """Return one effective budget for the gateway turn and its UI.
+
+    ``agent.max_turns`` is a global/CLI setting and must not silently raise
+    the Telegram INTERACTIVE profile's default.  Telegram gets 20 unless its
+    profile explicitly opts into another value with
+    ``gateway.interactive_max_iterations`` (or the legacy process-level
+    ``HERMES_TELEGRAM_MAX_ITERATIONS`` override).  The returned value is
+    passed to both AIAgent and TaskBudgets, and therefore drives enforcement,
+    watchdog state, and progress summaries together.
+    """
+    if getattr(source, "platform", None) == Platform.TELEGRAM:
+        cfg = user_config if isinstance(user_config, dict) else {}
+        gateway_cfg = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+        explicit = gateway_cfg.get("interactive_max_iterations")
+        if explicit is None:
+            explicit = os.getenv("HERMES_TELEGRAM_MAX_ITERATIONS")
+        if explicit is not None and str(explicit).strip():
+            try:
+                return max(1, int(explicit))
+            except (TypeError, ValueError):
+                logger.warning("Invalid Telegram interactive iteration budget: %r; using 20", explicit)
+        return 20
+    return _current_max_iterations()
 
 
 from contextlib import contextmanager as _contextmanager
@@ -5478,7 +5512,7 @@ class TurnRunner:
         if cfg_channel_prompt:
             combined_ephemeral = (combined_ephemeral + "\n\n" + cfg_channel_prompt).strip()
 
-        max_iterations = _current_max_iterations()
+        max_iterations = _gateway_max_iterations(ctx.source, ctx.user_config)
 
         try:
             model, runtime_kwargs = self._runner._resolve_session_agent_runtime(
@@ -6096,13 +6130,36 @@ class TurnRunner:
                 return ""
 
             clarify_id = _uuid.uuid4().hex[:10]
+            _task_id = str(
+                (getattr(agent, "_task_runtime", None)
+                 and getattr(agent._task_runtime, "task_id", "")) or ""
+            )
+
+            def _resume(answer: str) -> None:
+                if not _task_id:
+                    return
+                try:
+                    from gateway.task_persistence import attach_user_response
+                    attach_user_response(_task_id, answer)
+                    _loop = getattr(ctx, "_loop_for_step", None)
+                    if _loop is not None:
+                        asyncio.run_coroutine_threadsafe(
+                            self._schedule_waiting_task_resume(_task_id, answer, ctx),
+                            _loop,
+                        )
+                except Exception:
+                    logger.debug("Could not schedule clarification resume", exc_info=True)
             _clarify_mod.register(
                 clarify_id=clarify_id,
                 session_key=ctx.session_key or "",
                 question=question,
                 choices=list(choices) if choices else None,
                 multi_select=bool(multi_select),
+                on_resolve=_resume,
             )
+            _runtime = getattr(agent, "_task_runtime", None)
+            if _runtime is not None:
+                _runtime.enter_clarification(clarify_id, question)
 
             # For WeCom native streaming: finalize the current stream before
             # showing the clarify prompt so the post-answer output opens a
@@ -6164,12 +6221,15 @@ class TurnRunner:
             # AMBIGUOUS — the card may have posted with a late ack. Only a
             # definitive failure tears down the registration; ambiguous
             # falls through to the bounded wait so a late reply resolves.
-            _clarify_response = _clarify_send_then_wait(
+            _clarify_response = _clarify_send_without_wait(
                 fut,
-                clarify_id=clarify_id,
                 session_key=ctx.session_key or "",
                 clarify_mod=_clarify_mod,
             )
+            if _clarify_response is None:
+                raise _clarify_mod.ClarificationSuspended(
+                    clarify_id, question, ctx.session_key or ""
+                )
             # Only re-arm typing when the user actually answered — the
             # undeliverable sentinel and the timeout/cancellation strings
             # start with '[' and must pass through untouched.
@@ -6177,6 +6237,8 @@ class TurnRunner:
                 isinstance(_clarify_response, str)
                 and _clarify_response.startswith("[")
             ):
+                if _runtime is not None:
+                    _runtime.resume_after_clarification()
                 # User answered.  Reopen the typing indicator IMMEDIATELY —
                 # don't wait for the LLM's first post-answer token.  On native
                 # streaming (WeCom) the typing bubble is driven by the stream
@@ -6205,6 +6267,22 @@ class TurnRunner:
             return _clarify_response
 
         agent.clarify_callback = _clarify_callback_sync
+
+        # Attach the per-turn runtime record to the actual agent loop.  The
+        # registry is topic-scoped and does not gate the asyncio control path.
+        try:
+            from gateway.task_runtime import TaskBudgets, get_task_runtime_registry
+
+            agent._task_runtime = get_task_runtime_registry().start(
+                task_id=str(
+                    getattr(ctx, "task_runtime_task_id", None)
+                    or ctx.session_id or ctx.session_key or "turn"
+                ),
+                topic_key=str(ctx.session_key or ""),
+                budgets=TaskBudgets(max_iterations=max_iterations),
+            )
+        except Exception:
+            logger.debug("Could not attach gateway task runtime", exc_info=True)
 
         # Show assistant thinking between tool calls — independent of
         # tool_progress mode. Mattermost needs an explicit per-platform
@@ -6586,7 +6664,14 @@ class TurnRunner:
             )
             _conversation_kwargs = {
                 "conversation_history": agent_history,
-                "task_id": ctx.session_id,
+                # Tools/process sessions must belong to the durable Telegram
+                # route, not merely to the conversation session.  The latter
+                # is stable across turns but cannot identify which durable
+                # task owns a long-running subprocess.
+                "task_id": (
+                    getattr(ctx, "task_runtime_task_id", None)
+                    or ctx.session_id
+                ),
             }
             if _persist_user_message_override is not None:
                 _conversation_kwargs["persist_user_message"] = _persist_user_message_override
@@ -6605,14 +6690,31 @@ class TurnRunner:
             if _persist_user_timestamp_override is not None:
                 _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
             result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
+            runtime = getattr(agent, "_task_runtime", None)
+            if runtime is not None:
+                try:
+                    from gateway.task_runtime import classify_provider_failure
+
+                    error_text = str(result.get("error", "")) if isinstance(result, dict) else ""
+                    if classify_provider_failure(error_text) == "BLOCKED_BY_PROVIDER_LIMIT":
+                        runtime.mark_provider_limit()
+                    runtime.finish(
+                        success=bool(result.get("success", True))
+                        if isinstance(result, dict) else True
+                    )
+                except Exception:
+                    logger.debug("Could not finalize gateway task runtime", exc_info=True)
         finally:
             unregister_gateway_notify(_approval_session_key)
             # Cancel any pending clarify entries so blocked agent
             # threads don't hang past the end of the run (interrupt,
             # completion, gateway shutdown).  Idempotent.
             try:
-                from tools.clarify_gateway import clear_session as _clear_clarify_session
-                _clear_clarify_session(_approval_session_key)
+                _rt = getattr(agent, "_task_runtime", None)
+                from gateway.task_runtime import TaskState
+                if _rt is None or _rt.state != TaskState.WAITING_FOR_USER:
+                    from tools.clarify_gateway import clear_session as _clear_clarify_session
+                    _clear_clarify_session(_approval_session_key)
             except Exception:
                 pass
             reset_current_session_key(_approval_session_token)
@@ -7243,6 +7345,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._completion_deliveries_inflight: set[tuple[str, str, object]] = set()
         self._completion_deliveries_delivered: "OrderedDict[tuple[str, str, object], None]" = OrderedDict()
         self._completion_delivery_retention = 2048
+        # Durable Telegram task routes remain EXECUTING while a detached
+        # terminal/provider process is alive.  The small in-process set only
+        # prevents duplicate waiters; ownership/state remains in state.db.
+        self._task_process_watchers_lock = threading.Lock()
+        self._task_process_watchers: set[str] = set()
         # Agent-triggered terminal completions from one conversation often land
         # in the same scheduler tick.  Hold them briefly so the agent receives
         # one synthetic turn instead of one turn per process (#70300).
@@ -17531,12 +17638,114 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         return format_status_text()
 
+    async def _cancel_active_telegram_task(self, session_key: str, source, agent=None) -> bool:
+        """Persist cancellation before releasing an active Telegram turn."""
+        if getattr(source, "platform", None) != Platform.TELEGRAM:
+            return False
+        from gateway.session import build_telegram_topic_session_key
+        from gateway.task_persistence import list_tasks_for_session
+        from tools.process_registry import process_registry
+
+        topic_key = build_telegram_topic_session_key(
+            source.chat_id, getattr(source, "thread_id", None)
+        )
+        task_id = str(
+            getattr(getattr(agent, "_task_runtime", None), "task_id", "") or ""
+        )
+        if task_id:
+            try:
+                from gateway.task_persistence import get_task_row
+                current_row = get_task_row(task_id)
+                if current_row and current_row.get("execution_status") in {
+                    "executed", "failed", "rejected", "cancelled",
+                }:
+                    task_id = ""
+            except Exception:
+                logger.debug("task_cancel stage=lookup task_id=%s failed", task_id, exc_info=True)
+        if not task_id:
+            keys = [session_key, topic_key]
+            rows = []
+            for key in dict.fromkeys(keys):
+                rows.extend(await asyncio.to_thread(list_tasks_for_session, key, 20))
+            active = [row for row in rows if row.get("execution_status") == "executing"]
+            if active:
+                active.sort(key=lambda row: row.get("updated_at") or 0, reverse=True)
+                task_id = str(active[0].get("task_id") or "")
+
+        # The outer Telegram coroutine may have released its worker slot while
+        # a provider/tool process remains alive. Resolve that exact topic's
+        # process sessions independently of the cached agent.
+        process_rows = []
+        if task_id:
+            process_rows = process_registry.list_sessions(
+                task_id=task_id, session_key=topic_key
+            )
+        if not process_rows:
+            process_rows = [
+                row for row in process_registry.list_sessions(session_key=topic_key)
+                if row.get("status") == "running"
+                and (
+                    not task_id
+                    or row.get("task_id") in ("", task_id)
+                    # Exact Telegram topic is the ownership boundary. This
+                    # branch also cleans up sessions created before durable
+                    # task_id propagation was fixed.
+                    or row.get("session_key") == topic_key
+                )
+            ]
+            if not task_id:
+                process_task_ids = {
+                    str(row.get("task_id") or "") for row in process_rows
+                    if row.get("task_id")
+                }
+                if len(process_task_ids) == 1:
+                    task_id = next(iter(process_task_ids))
+
+        if not task_id:
+            return False
+        cancellation_persisted = False
+        try:
+            from gateway.task_runtime import get_task_runtime_registry
+            get_task_runtime_registry().request_cancel(task_id)
+        except Exception:
+            logger.debug("task_cancel stage=runtime task_id=%s failed", task_id, exc_info=True)
+        try:
+            from gateway.task_persistence import cancel_running_task
+            cancellation_persisted = cancel_running_task(task_id)
+            if cancellation_persisted:
+                logger.info("task_cancel stage=durable task_id=%s state=CANCELLED", task_id)
+        except Exception:
+            logger.error("task_cancel stage=durable task_id=%s failed", task_id, exc_info=True)
+        for process_row in process_rows:
+            if process_row.get("status") != "running":
+                continue
+            try:
+                process_registry.kill_process(
+                    str(process_row.get("session_id") or ""),
+                    source="telegram.task_cancel",
+                )
+                logger.info(
+                    "task_cancel stage=process task_id=%s process_session_id=%s pid=%s",
+                    task_id, process_row.get("session_id"), process_row.get("pid"),
+                )
+            except Exception:
+                logger.error(
+                    "task_cancel stage=process task_id=%s process_session_id=%s failed",
+                    task_id, process_row.get("session_id"), exc_info=True,
+                )
+        return bool(cancellation_persisted or any(
+            row.get("status") == "running" for row in process_rows
+        ))
+
     async def _busy_stop_command(self, event: MessageEvent, quick_key: str, source):
         # /stop must hard-kill the session when an agent is running.
         # A soft interrupt (agent.interrupt()) doesn't help when the agent
         # is truly hung — the executor thread is blocked and never checks
         # _interrupt_requested.  Force-clean _running_agents so the session
         # is unlocked and subsequent messages are processed normally.
+        state = self._peek_session_state(quick_key)
+        running_agent = state.turn.agent if state else None
+        await self._cancel_active_telegram_task(quick_key, source, running_agent)
         await self._interrupt_and_clear_session(
             quick_key,
             source,
@@ -18052,6 +18261,31 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # direct replies to multi-choice prompts are accepted too ("2" maps
         # to the second option). Slash
         # commands still bypass this path so /stop and friends keep working.
+        # V2.1 durable path: a suspended Telegram task has no worker/event
+        # waiter. Consume the answer atomically and enqueue a fresh turn.
+        if allow_gateway_control and source.platform == Platform.TELEGRAM:
+            try:
+                from gateway.task_persistence import (
+                    get_waiting_task_for_session, attach_user_response,
+                )
+                _waiting = await asyncio.to_thread(
+                    get_waiting_task_for_session, _quick_key
+                )
+                if _waiting is not None and (event.text or "").strip():
+                    _answer = (event.text or "").strip()
+                    if await asyncio.to_thread(
+                        attach_user_response, _waiting["task_id"], _answer
+                    ):
+                        asyncio.create_task(
+                            self._schedule_waiting_task_resume(
+                                _waiting["task_id"], _answer,
+                                types.SimpleNamespace(source=source),
+                            )
+                        )
+                        return ""
+            except Exception:
+                logger.debug("Durable clarification resume failed", exc_info=True)
+
         _clarify_mod = None
         try:
             from tools import clarify_gateway as _clarify_mod
@@ -19244,6 +19478,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "protect the transcript, this message was not processed. "
                     "Wait for the active turn to finish, then resend it."
                 )
+            except Exception as exc:
+                if exc.__class__.__name__ != "ClarificationSuspended":
+                    raise
+                logger.info(
+                    "Durably suspended clarification task for session %s",
+                    _quick_key,
+                )
+                return None
             try:
                 await self._run_post_turn_hooks(
                     agent_result=_agent_result,
@@ -20059,15 +20301,43 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _image_classified = is_image_task(
             message_text, has_attachment=has_attachment, topic_name=topic_name
         )
-        # TEMPORARY debug trace (task 5b0511bd9a464958bcfa1332ed578b45 root
-        # cause investigation) — no secrets/tokens, no full prompt text.
+        # TEMPORARY debug trace (task 5b0511bd9a464958bcfa1332ed578b45 and
+        # 1efbf72412bd4c28a2119200932b30f6 root cause investigation) — no
+        # secrets/tokens, no full prompt text.
         logger.info(
             "IMAGE_ROUTE_TRACE stage=image_gate task_type=%s provider=none "
-            "model=none generic_router_called=false image_router_called=%s",
+            "model=none generic_router_called=false image_router_called=%s "
+            "has_attachment=%s",
             "IMAGE" if _image_classified else "UNCLASSIFIED",
             str(_image_classified).lower(),
+            str(has_attachment).lower(),
         )
         if not _image_classified:
+            # Hard fail-closed guard (live task 1efbf72412bd4c28a2119200932b30f6):
+            # an image attachment with an intent the classifier could not
+            # resolve must NEVER fall through to the coding-risk router —
+            # that previously assigned openai-codex to a native-vision
+            # attachment turn with task_type=UNCLASSIFIED. This guard is
+            # deliberately independent of the classifier's own logic (a
+            # structural belt-and-braces check, not a smarter regex) so it
+            # still holds even if is_image_task() regresses again in the
+            # future: any attachment + unresolved intent is IMAGE_INTENT_UNCLEAR,
+            # never silent coding routing.
+            if has_attachment:
+                logger.info(
+                    "IMAGE_ROUTE_TRACE stage=fail_closed_guard task_type=IMAGE_INTENT_UNCLEAR "
+                    "provider=none model=none generic_router_called=false "
+                    "image_router_called=false has_attachment=true",
+                )
+                adapter = self._adapter_for_source(source)
+                send_fn = getattr(adapter, "send", None)
+                if callable(send_fn):
+                    await send_fn(
+                        str(source.chat_id or ""),
+                        "Image received. Tell me what image operation you want.",
+                        metadata={"thread_id": str(getattr(source, "thread_id", None) or "") or None},
+                    )
+                return True
             return False
 
         from gateway.image_task_router import (
@@ -20188,30 +20458,71 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             route.task_id, result_image_path=str(image_ref), provider=result_provider,
         )
         caption = f"✅ IMAGE READY\nTask: `{route.task_id}`"
+        delivery_chat_id = str(source.chat_id or "")
+        delivery_thread_id = str(getattr(source, "thread_id", None) or "")
+
+        def _persist_delivery(send_result) -> None:
+            """Persist a durable delivery acknowledgement using the REAL
+            Telegram API response (SendResult.message_id) — never marked
+            delivered before the send call itself reports success. Never
+            raises: delivery-ack persistence is best-effort additive safety,
+            matching every other persistence call in this module, and must
+            never block/duplicate the user-visible send that already
+            happened.
+            """
+            try:
+                from gateway.image_task_persistence import mark_delivered, mark_delivery_failed
+
+                ok = bool(send_result is not None and getattr(send_result, "success", False))
+                if ok:
+                    msg_id = getattr(send_result, "message_id", None)
+                    mark_delivered(
+                        route.task_id,
+                        telegram_message_id=str(msg_id or ""),
+                        chat_id=delivery_chat_id,
+                        message_thread_id=delivery_thread_id,
+                    )
+                else:
+                    err = getattr(send_result, "error", None) if send_result is not None else "no SendResult returned"
+                    mark_delivery_failed(route.task_id, error_message=str(err or "unknown send failure"))
+            except Exception:
+                logger.error(
+                    "image_task_router: delivery-ack persistence failed for %s",
+                    route.task_id, exc_info=True,
+                )
+
         try:
             if os.path.isabs(str(image_ref)) and os.path.exists(str(image_ref)):
                 send_fn = getattr(adapter, "send_image_file", None)
                 if callable(send_fn):
-                    await send_fn(
+                    send_result = await send_fn(
                         chat_id=str(source.chat_id or ""),
                         image_path=str(image_ref),
                         caption=caption,
                         metadata=thread_meta,
                     )
+                    _persist_delivery(send_result)
                     return
             send_fn = getattr(adapter, "send_image", None)
             if callable(send_fn):
-                await send_fn(
+                send_result = await send_fn(
                     chat_id=str(source.chat_id or ""),
                     image_url=str(image_ref),
                     caption=caption,
                     metadata=thread_meta,
                 )
-        except Exception:
+                _persist_delivery(send_result)
+        except Exception as _send_exc:
             logger.error(
                 "image_task_router: failed to deliver result for %s",
                 route.task_id, exc_info=True,
             )
+            try:
+                from gateway.image_task_persistence import mark_delivery_failed
+
+                mark_delivery_failed(route.task_id, error_message=str(_send_exc)[:500])
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Telegram task risk router (gateway/task_router.py)
@@ -20302,10 +20613,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             approval_reason,
             classify_and_select,
             infer_environment,
+            infer_execution_policy,
             requires_approval,
         )
 
-        risk, agent = classify_and_select(message_text)
+        execution_policy = infer_execution_policy(message_text)
+        risk, agent = classify_and_select(
+            message_text, execution_policy=execution_policy
+        )
         # TEMPORARY debug trace (task 5b0511bd9a464958bcfa1332ed578b45 root
         # cause investigation) — no secrets/tokens, no full prompt text.
         logger.info(
@@ -20373,6 +20688,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if consumed is None:
             return True, None
         await self._apply_task_route_model_override(session_key, consumed.agent)
+        event.metadata = dict(getattr(event, "metadata", None) or {})
+        event.metadata["task_runtime_task_id"] = consumed.task_id
         return False, consumed.task_id
 
     async def _apply_task_route_model_override(self, session_key: str, agent) -> None:
@@ -20408,6 +20725,84 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     def _mark_task_route_executed(self, task_id: str, agent_result) -> None:
         try:
+            from tools.process_registry import process_registry
+
+            live_processes = [
+                row for row in process_registry.list_sessions(task_id=task_id)
+                if row.get("status") == "running"
+            ]
+            if live_processes:
+                # terminal(background=true) returns immediately by design. Do
+                # not close the owning durable task at that boundary. A
+                # bounded polling thread reconciles the route after the
+                # subprocess exits without holding the Telegram event loop or
+                # an execution worker.
+                watcher_lock = getattr(self, "_task_process_watchers_lock", None)
+                watcher_set = getattr(self, "_task_process_watchers", None)
+                if watcher_lock is None:
+                    watcher_lock = threading.Lock()
+                    self._task_process_watchers_lock = watcher_lock
+                if watcher_set is None:
+                    watcher_set = set()
+                    self._task_process_watchers = watcher_set
+                with watcher_lock:
+                    if task_id in watcher_set:
+                        return
+                    watcher_set.add(task_id)
+
+                process_ids = [str(row.get("session_id")) for row in live_processes]
+
+                def _reconcile_detached_processes() -> None:
+                    try:
+                        while True:
+                            running = False
+                            for process_id in process_ids:
+                                row = next(
+                                    (
+                                        item for item in process_registry.list_sessions()
+                                        if item.get("session_id") == process_id
+                                    ),
+                                    None,
+                                )
+                                if row and row.get("status") == "running":
+                                    running = True
+                                    break
+                            if not running:
+                                break
+                            time.sleep(1.0)
+                        current = None
+                        try:
+                            from gateway.task_persistence import get_task_row
+                            current = get_task_row(task_id)
+                        except Exception:
+                            pass
+                        if current and current.get("execution_status") == "cancelled":
+                            return
+                        from gateway.task_persistence import mark_executed
+                        mark_executed(task_id, success=True)
+                        logger.info(
+                            "task_process_reconcile task_id=%s process_sessions=%s state=COMPLETED",
+                            task_id, ",".join(process_ids),
+                        )
+                    except Exception:
+                        logger.error(
+                            "task_process_reconcile task_id=%s failed",
+                            task_id, exc_info=True,
+                        )
+                    finally:
+                        with watcher_lock:
+                            watcher_set.discard(task_id)
+
+                threading.Thread(
+                    target=_reconcile_detached_processes,
+                    name=f"hermes-task-process-{task_id[:8]}",
+                    daemon=True,
+                ).start()
+                logger.info(
+                    "task_process_ownership task_id=%s state=RUNNING process_sessions=%s",
+                    task_id, ",".join(process_ids),
+                )
+                return
             from gateway.task_router import get_task_registry
             success = bool(agent_result.get("success")) if isinstance(agent_result, dict) else True
             if not success and self._is_provider_limit_task_result(agent_result):
@@ -20529,6 +20924,44 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 task_id, exc_info=True,
             )
             registry.mark_executed(task_id, success=False)
+
+    async def _schedule_waiting_task_resume(self, task_id: str, answer: str, ctx) -> None:
+        """Re-enter a suspended Telegram task as a fresh coroutine.
+
+        The answer is an ordinary new user turn in the existing session; the
+        durable task id pins routing and prevents a second independent task.
+        """
+        from gateway.task_persistence import get_task_row
+        row = await asyncio.to_thread(get_task_row, task_id)
+        if not row or row.get("execution_status") not in {"resumable", "executing"}:
+            logger.info(
+                "task_resume stage=skipped task_id=%s status=%s",
+                task_id, row.get("execution_status") if row else "missing",
+            )
+            return
+        logger.info(
+            "task_resume stage=dispatch task_id=%s status=%s provider=%s model=%s",
+            task_id, row.get("execution_status"),
+            row.get("selected_provider"), row.get("selected_model"),
+        )
+        event = MessageEvent(
+            text=f"[Clarification answer for task {task_id[:8]}]: {answer}",
+            source=ctx.source,
+            message_id=f"task-router-clarify-{task_id}-{uuid.uuid4().hex[:8]}",
+            metadata={
+                "task_router_resume_task_id": task_id,
+                "task_runtime_task_id": task_id,
+            },
+        )
+        try:
+            await self._handle_message(event)
+        except Exception:
+            logger.error(
+                "task_resume stage=failed task_id=%s provider=%s model=%s",
+                task_id, row.get("selected_provider"), row.get("selected_model"),
+                exc_info=True,
+            )
+            raise
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
@@ -21940,6 +22373,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key,
                 run_generation=run_generation,
                 event_message_id=self._reply_anchor_for_event(event),
+                task_runtime_task_id=_task_route_id,
                 channel_prompt=event.channel_prompt,
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
@@ -29681,6 +30115,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None,
         message_type: Optional[str] = None,
+        task_runtime_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -29695,6 +30130,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._run_agent_inner(
                 message, context_prompt, history, source, session_id,
                 session_key=session_key, run_generation=run_generation,
+                task_runtime_task_id=task_runtime_task_id,
                 _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
@@ -29708,6 +30144,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._run_agent_inner(
                 message, context_prompt, history, source, session_id,
                 session_key=session_key, run_generation=run_generation,
+                task_runtime_task_id=task_runtime_task_id,
                 _interrupt_depth=_interrupt_depth, event_message_id=event_message_id,
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
@@ -29857,6 +30294,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None,
         message_type: Optional[str] = None,
+        task_runtime_task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -29870,6 +30308,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         This is run in a thread pool to not block the event loop.
         Supports interruption via new messages.
         """
+        # This timestamp belongs to this fresh execution coroutine. The outer
+        # message handler has a separate turn timestamp; the watchdog below
+        # must use a value from this scope, including after clarification
+        # resumes.
+        _turn_started_monotonic = time.monotonic()
+
         # ---- Proxy mode: delegate to remote API server ----
         if self._get_proxy_url():
             return await self._run_agent_via_proxy(
@@ -30167,6 +30611,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             persist_user_timestamp=persist_user_timestamp,
             persist_user_display_kind=persist_user_display_kind,
         )
+        # TurnRunner receives the durable per-turn context, not the outer
+        # MessageEvent. Carry the task identity explicitly for normal and
+        # resumed Telegram executions.
+        turn_ctx.task_runtime_task_id = task_runtime_task_id
         turn_runner = TurnRunner(self, turn_ctx)
         # Callback invoked by agent on tool lifecycle events — extracted to
         # TurnRunner.progress_callback (bound method, same signature).
@@ -30733,6 +31181,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # HERMES_AGENT_TIMEOUT env var (env var takes precedence).
             # Default 1800s (30 min inactivity).  0 = unlimited.
             _agent_timeout_raw = _float_env("HERMES_AGENT_TIMEOUT", 1800)
+            if (
+                source.platform == Platform.TELEGRAM
+                and "HERMES_AGENT_TIMEOUT" not in os.environ
+            ):
+                _agent_timeout_raw = _float_env(
+                    "HERMES_TELEGRAM_MAX_WALL_CLOCK", 8 * 60
+                )
             _agent_timeout = _agent_timeout_raw if _agent_timeout_raw > 0 else None
             _agent_warning_raw = _float_env("HERMES_AGENT_TIMEOUT_WARNING", 900)
             _agent_warning = _agent_warning_raw if _agent_warning_raw > 0 else None
@@ -30907,7 +31362,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 )
                             except Exception as _warn_err:
                                 logger.debug("Inactivity warning send error: %s", _warn_err)
-                    if _idle_secs >= _agent_timeout:
+                    _wall_elapsed = time.monotonic() - _turn_started_monotonic
+                    if _idle_secs >= _agent_timeout or _wall_elapsed >= _agent_timeout:
                         _inactivity_timeout = True
                         threading.Thread(
                             target=_abandon_timed_out_gateway_turn,
@@ -31393,6 +31849,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     session_id=session_id,
                     session_key=next_session_key,
                     run_generation=run_generation,
+                    task_runtime_task_id=task_runtime_task_id,
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,

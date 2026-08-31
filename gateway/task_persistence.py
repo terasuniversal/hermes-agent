@@ -116,9 +116,48 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             rejected_at REAL,
             executed_at REAL,
             owner_pid INTEGER,
-            owner_started_at INTEGER
+            owner_started_at INTEGER,
+            execution_started_at REAL,
+            execution_deadline REAL,
+            last_progress_at REAL,
+            last_iteration_at REAL,
+            iteration_count INTEGER NOT NULL DEFAULT 0,
+            provider_retry_count INTEGER NOT NULL DEFAULT 0,
+            tool_retry_count INTEGER NOT NULL DEFAULT 0,
+            cancellation_requested INTEGER NOT NULL DEFAULT 0,
+            no_progress_count INTEGER NOT NULL DEFAULT 0,
+            runtime_profile TEXT,
+            last_runtime_state TEXT,
+            clarification_id TEXT,
+            clarification_question TEXT,
+            pending_user_input_reason TEXT,
+            continuation_stage TEXT,
+            continuation_context TEXT
         )"""
     )
+    # Forward-only additive migration for databases created before V2.1.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(telegram_task_routes)")}
+    additions = {
+        "execution_started_at": "REAL",
+        "execution_deadline": "REAL",
+        "last_progress_at": "REAL",
+        "last_iteration_at": "REAL",
+        "iteration_count": "INTEGER NOT NULL DEFAULT 0",
+        "provider_retry_count": "INTEGER NOT NULL DEFAULT 0",
+        "tool_retry_count": "INTEGER NOT NULL DEFAULT 0",
+        "cancellation_requested": "INTEGER NOT NULL DEFAULT 0",
+        "no_progress_count": "INTEGER NOT NULL DEFAULT 0",
+        "runtime_profile": "TEXT",
+        "last_runtime_state": "TEXT",
+        "clarification_id": "TEXT",
+        "clarification_question": "TEXT",
+        "pending_user_input_reason": "TEXT",
+        "continuation_stage": "TEXT",
+        "continuation_context": "TEXT",
+    }
+    for name, definition in additions.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE telegram_task_routes ADD COLUMN {name} {definition}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_ttr_dedupe ON telegram_task_routes(dedupe_key)"
     )
@@ -192,6 +231,7 @@ def upsert_task_row(
     approved_at: Optional[float] = None,
     rejected_at: Optional[float] = None,
     executed_at: Optional[float] = None,
+    runtime_state: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Best-effort durable upsert of a task's current state.
 
@@ -209,8 +249,15 @@ def upsert_task_row(
                 user_id, dedupe_key, request_text, risk_level,
                 selected_provider, selected_model, approval_status,
                 execution_status, prompt_sent, decided_by, created_at,
-                updated_at, approved_at, rejected_at, executed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                updated_at, approved_at, rejected_at, executed_at,
+                execution_started_at, execution_deadline, last_progress_at,
+                last_iteration_at, iteration_count, provider_retry_count,
+                tool_retry_count, cancellation_requested, no_progress_count,
+                runtime_profile, last_runtime_state, clarification_id,
+                clarification_question, pending_user_input_reason,
+                continuation_stage, continuation_context
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 approval_status=excluded.approval_status,
                 execution_status=excluded.execution_status,
@@ -219,7 +266,23 @@ def upsert_task_row(
                 updated_at=excluded.updated_at,
                 approved_at=COALESCE(excluded.approved_at, telegram_task_routes.approved_at),
                 rejected_at=COALESCE(excluded.rejected_at, telegram_task_routes.rejected_at),
-                executed_at=COALESCE(excluded.executed_at, telegram_task_routes.executed_at)
+                executed_at=COALESCE(excluded.executed_at, telegram_task_routes.executed_at),
+                execution_started_at=COALESCE(excluded.execution_started_at, telegram_task_routes.execution_started_at),
+                execution_deadline=COALESCE(excluded.execution_deadline, telegram_task_routes.execution_deadline),
+                last_progress_at=COALESCE(excluded.last_progress_at, telegram_task_routes.last_progress_at),
+                last_iteration_at=COALESCE(excluded.last_iteration_at, telegram_task_routes.last_iteration_at),
+                iteration_count=excluded.iteration_count,
+                provider_retry_count=excluded.provider_retry_count,
+                tool_retry_count=excluded.tool_retry_count,
+                cancellation_requested=excluded.cancellation_requested,
+                no_progress_count=excluded.no_progress_count,
+                runtime_profile=COALESCE(excluded.runtime_profile, telegram_task_routes.runtime_profile),
+                last_runtime_state=COALESCE(excluded.last_runtime_state, telegram_task_routes.last_runtime_state),
+                clarification_id=COALESCE(excluded.clarification_id, telegram_task_routes.clarification_id),
+                clarification_question=COALESCE(excluded.clarification_question, telegram_task_routes.clarification_question),
+                pending_user_input_reason=COALESCE(excluded.pending_user_input_reason, telegram_task_routes.pending_user_input_reason),
+                continuation_stage=COALESCE(excluded.continuation_stage, telegram_task_routes.continuation_stage),
+                continuation_context=COALESCE(excluded.continuation_context, telegram_task_routes.continuation_context)
             """,
             (
                 task_id, platform, chat_id, message_thread_id, session_key,
@@ -227,8 +290,80 @@ def upsert_task_row(
                 selected_provider, selected_model, approval_status,
                 execution_status, int(prompt_sent), decided_by, created_at,
                 now, approved_at, rejected_at, executed_at,
+                (runtime_state or {}).get("execution_started_at"),
+                (runtime_state or {}).get("execution_deadline"),
+                (runtime_state or {}).get("last_progress_at"),
+                (runtime_state or {}).get("last_iteration_at"),
+                int((runtime_state or {}).get("iteration_count", 0)),
+                int((runtime_state or {}).get("provider_retry_count", 0)),
+                int((runtime_state or {}).get("tool_retry_count", 0)),
+                int(bool((runtime_state or {}).get("cancellation_requested", False))),
+                int((runtime_state or {}).get("no_progress_count", 0)),
+                (runtime_state or {}).get("runtime_profile"),
+                (runtime_state or {}).get("last_runtime_state"),
+                (runtime_state or {}).get("clarification_id"),
+                (runtime_state or {}).get("clarification_question"),
+                (runtime_state or {}).get("pending_user_input_reason"),
+                (runtime_state or {}).get("continuation_stage"),
+                (runtime_state or {}).get("continuation_context"),
             ),
         )
+
+
+def update_runtime_state(task_id: str, state: Dict[str, Any]) -> bool:
+    """Bounded, task-scoped heartbeat update; absent legacy rows are ignored."""
+    allowed = {
+        "execution_started_at", "execution_deadline", "last_progress_at",
+        "last_iteration_at", "iteration_count", "provider_retry_count",
+        "tool_retry_count", "cancellation_requested", "no_progress_count",
+        "runtime_profile", "last_runtime_state", "clarification_id",
+        "clarification_question", "pending_user_input_reason",
+        "continuation_stage", "continuation_context",
+    }
+    values = {k: state[k] for k in state if k in allowed}
+    if not values:
+        return False
+    if values.get("last_runtime_state") == "WAITING_FOR_USER":
+        values["execution_status"] = "waiting_for_user"
+    elif values.get("last_runtime_state") == "CANCELLED":
+        values["execution_status"] = "cancelled"
+    assignments = ", ".join(f"{k}=?" for k in values)
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE telegram_task_routes SET {assignments}, updated_at=? WHERE task_id=?",
+            (*values.values(), time.time(), task_id),
+        )
+        return cur.rowcount > 0
+
+
+def get_waiting_task_for_session(session_key: str) -> Optional[Dict[str, Any]]:
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT * FROM telegram_task_routes WHERE session_key=? "
+            "AND execution_status='waiting_for_user' "
+            "ORDER BY updated_at DESC LIMIT 1", (session_key,)
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return dict(zip((d[0] for d in cur.description), row))
+
+
+def attach_user_response(task_id: str, response: str) -> bool:
+    """Atomically consume one answer and make the task resumable."""
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "UPDATE telegram_task_routes SET execution_status='resumable', "
+            "execution_deadline=CASE WHEN execution_deadline IS NULL THEN NULL "
+            "ELSE execution_deadline + MAX(0, ? - updated_at) END, "
+            "pending_user_input_reason=NULL, clarification_id=NULL, "
+            "clarification_question=NULL, continuation_stage='clarification_answered', "
+            "continuation_context=?, updated_at=? "
+            "WHERE task_id=? AND execution_status='waiting_for_user'",
+            (now, str(response), now, task_id),
+        )
+        return cur.rowcount > 0
 
 
 def approve_task(task_id: str, *, decided_by: str) -> bool:
@@ -382,6 +517,26 @@ def cancel_task(task_id: str) -> bool:
         return cursor.rowcount > 0
 
 
+def cancel_running_task(task_id: str) -> bool:
+    """Atomically cancel an actively executing task.
+
+    This is separate from :func:`cancel_task`: an executing task needs its
+    cancellation flag persisted before the provider/tool interrupt releases
+    the in-memory session slot.
+    """
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        cursor = conn.execute(
+            """UPDATE telegram_task_routes
+               SET approval_status='cancelled', execution_status='cancelled',
+                   cancellation_requested=1, execution_claim_token=NULL,
+                   updated_at=?
+               WHERE task_id=? AND execution_status='executing'""",
+            (now, task_id),
+        )
+        return cursor.rowcount > 0
+
+
 def resume_task(task_id: str) -> Optional[str]:
     """Atomically resume a BLOCKED_BY_PROVIDER_LIMIT or RECOVERY_REQUIRED task.
 
@@ -430,8 +585,24 @@ def list_tasks_for_session(session_key: str, limit: int = 10) -> List[Dict[str, 
     with _DB_LOCK, _transaction() as conn:
         cur = conn.execute(
             "SELECT * FROM telegram_task_routes WHERE session_key=? "
-            "ORDER BY created_at DESC LIMIT ?",
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (session_key, int(limit)),
+        )
+        columns = [d[0] for d in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+
+
+def list_tasks_for_telegram_topic(
+    chat_id: str, message_thread_id: Optional[str], limit: int = 20
+) -> List[Dict[str, Any]]:
+    """List durable tasks by Telegram's physical chat/topic identity."""
+    with _DB_LOCK, _transaction() as conn:
+        cur = conn.execute(
+            "SELECT * FROM telegram_task_routes "
+            "WHERE platform='telegram' AND chat_id=? "
+            "AND COALESCE(message_thread_id, '')=? "
+            "ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+            (str(chat_id or ""), str(message_thread_id or ""), int(limit)),
         )
         columns = [d[0] for d in cur.description]
         return [dict(zip(columns, row)) for row in cur.fetchall()]

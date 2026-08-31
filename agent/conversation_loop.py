@@ -64,6 +64,23 @@ from agent.message_sanitization import (
     _strip_non_ascii,
     serialized_messages_bytes,
 )
+
+
+def _task_runtime_checkpoint(agent, *, iteration: bool = False) -> None:
+    """Bridge the real conversation loop to the gateway task watchdog."""
+    runtime = getattr(agent, "_task_runtime", None)
+    if runtime is None:
+        return
+    try:
+        if iteration:
+            runtime.record_iteration()
+        state = runtime.watchdog()
+        if runtime.cancellation_requested_now() or state.value in {
+            "STALLED", "CANCELLED", "RECOVERY_REQUIRED",
+        }:
+            agent._interrupt_requested = True
+    except Exception:
+        logging.getLogger(__name__).debug("task runtime checkpoint failed", exc_info=True)
 # Must mirror _STALE_TOOL_CALL_MARKER_RE in hermes_state.py — kept local
 # to avoid importing hermes_state at module load time (its module-level
 # DEFAULT_DB_PATH = get_hermes_home() / "state.db" breaks tests that
@@ -2020,6 +2037,7 @@ def run_conversation(
         )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
+        _task_runtime_checkpoint(agent)
         _redirect_text = agent._drain_pending_redirect()
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)
@@ -2058,6 +2076,11 @@ def run_conversation(
         
         api_call_count += 1
         agent._api_call_count = api_call_count
+        _task_runtime_checkpoint(agent, iteration=True)
+        if agent._interrupt_requested:
+            interrupted = True
+            _turn_exit_reason = "task_runtime_limit"
+            break
         agent._touch_activity(f"starting API call #{api_call_count}")
 
         # Grace call: the budget is exhausted but we gave the model one
@@ -6664,11 +6687,15 @@ def run_conversation(
                     _backoff_policy or "default",
                     api_error,
                 )
+                runtime = getattr(agent, "_task_runtime", None)
+                if runtime is not None and not runtime.provider_retry():
+                    agent._interrupt_requested = True
                 # Sleep in small increments so we can respond to interrupts quickly
                 # instead of blocking the entire wait_time in one sleep() call
                 sleep_end = time.time() + wait_time
                 _backoff_touch_counter = 0
                 while time.time() < sleep_end:
+                    _task_runtime_checkpoint(agent)
                     if agent._interrupt_requested:
                         # Same preserve-redirect rule as the retry-wait above:
                         # a steering correction must survive backoff, not die

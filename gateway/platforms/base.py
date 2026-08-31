@@ -486,7 +486,7 @@ def proxy_kwargs_for_bot(proxy_url: str | None) -> dict:
             connector = ProxyConnector.from_url(proxy_url, rdns=True)
             return {"connector": connector}
         except ImportError:
-            logger.warning(
+            logger.info(
                 "aiohttp_socks not installed — SOCKS proxy %s ignored. "
                 "Run: pip install aiohttp-socks",
                 proxy_url,

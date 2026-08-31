@@ -96,16 +96,24 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             owner_pid INTEGER,
             owner_started_at INTEGER,
             task_type TEXT NOT NULL DEFAULT 'IMAGE',
-            provider TEXT
+            provider TEXT,
+            delivery_status TEXT,
+            telegram_message_id TEXT,
+            delivered_at REAL,
+            delivery_error TEXT
         )"""
     )
-    # Additive migration for rows created before task_type/provider existed
-    # (pre-fix V2 rows) — ALTER TABLE ADD COLUMN is a no-op error we swallow
-    # when the column is already present, matching the existing
-    # gateway.delivery_ledger migration convention.
+    # Additive migration for rows created before task_type/provider/delivery
+    # tracking existed (pre-fix V2 rows) — ALTER TABLE ADD COLUMN is a no-op
+    # error we swallow when the column is already present, matching the
+    # existing gateway.delivery_ledger migration convention.
     for _ddl in (
         "ALTER TABLE telegram_image_tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'IMAGE'",
         "ALTER TABLE telegram_image_tasks ADD COLUMN provider TEXT",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN delivery_status TEXT",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN telegram_message_id TEXT",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN delivered_at REAL",
+        "ALTER TABLE telegram_image_tasks ADD COLUMN delivery_error TEXT",
     ):
         try:
             conn.execute(_ddl)
@@ -368,6 +376,85 @@ def mark_failed(task_id: str, *, error_message: str) -> bool:
     except Exception:
         logger.error("image_task_persistence: mark_failed failed for %s", task_id, exc_info=True)
         return False
+
+
+def mark_delivered(
+    task_id: str, *, telegram_message_id: str, chat_id: str, message_thread_id: str,
+) -> bool:
+    """Persist a durable delivery acknowledgement AFTER the Telegram send
+    call has returned success (real API response) — never called
+    speculatively before the send. Idempotent: a second call for the same
+    task_id (e.g. a retried callback) simply re-writes the same delivered
+    state rather than raising, so callers do not need to special-case
+    "already delivered" themselves.
+
+    ``chat_id``/``message_thread_id`` are accepted and compared defensively:
+    if a caller ever attempts to record a delivery acknowledgement for a
+    chat/thread that does not match the row on file, we refuse and log
+    loudly rather than silently trusting mismatched identity (defense in
+    depth alongside ``ImageTaskRegistry.validate_callback_identity``).
+    """
+    now = time.time()
+    try:
+        with _DB_LOCK, _transaction() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT chat_id, message_thread_id FROM telegram_image_tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                logger.error(
+                    "image_task_persistence: mark_delivered called for unknown task %s",
+                    task_id,
+                )
+                return False
+            existing_chat = str(row["chat_id"] or "")
+            existing_thread = str(row["message_thread_id"] or "")
+            if existing_chat != str(chat_id or "") or existing_thread != str(message_thread_id or ""):
+                logger.error(
+                    "image_task_persistence: refusing delivery ack for %s — "
+                    "chat/thread mismatch (row=%s/%s, callback=%s/%s)",
+                    task_id, existing_chat, existing_thread, chat_id, message_thread_id,
+                )
+                return False
+            cur = conn.execute(
+                """UPDATE telegram_image_tasks
+                   SET delivery_status='delivered', telegram_message_id=?,
+                       delivered_at=?, delivery_error=NULL, updated_at=?
+                   WHERE task_id=?""",
+                (str(telegram_message_id), now, now, task_id),
+            )
+            return cur.rowcount == 1
+    except Exception:
+        logger.error("image_task_persistence: mark_delivered failed for %s", task_id, exc_info=True)
+        return False
+
+
+def mark_delivery_failed(task_id: str, *, error_message: str) -> bool:
+    """Persist a durable delivery failure. Distinct from ``mark_failed``
+    (provider generation failure) — this specifically marks that the image
+    WAS generated successfully but the Telegram send itself failed."""
+    now = time.time()
+    try:
+        with _DB_LOCK, _transaction() as conn:
+            cur = conn.execute(
+                """UPDATE telegram_image_tasks
+                   SET delivery_status='failed', delivery_error=?, updated_at=?
+                   WHERE task_id=?""",
+                (str(error_message)[:500], now, task_id),
+            )
+            return cur.rowcount == 1
+    except Exception:
+        logger.error("image_task_persistence: mark_delivery_failed failed for %s", task_id, exc_info=True)
+        return False
+
+
+def get_delivery_status(task_id: str) -> Optional[str]:
+    """Read-only: current delivery_status for a task, or None if unknown."""
+    row = get_image_task_row(task_id)
+    if row is None:
+        return None
+    return row.get("delivery_status")
 
 
 def cancel_image_task(task_id: str) -> bool:

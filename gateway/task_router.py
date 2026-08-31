@@ -164,7 +164,7 @@ def classify_task_risk(text: Optional[str]) -> RiskLevel:
     return RiskLevel.LOW
 
 
-def select_agent_for_risk(risk: RiskLevel) -> AgentSelection:
+def select_agent_for_risk(risk: RiskLevel, *, execution_policy: str = "") -> AgentSelection:
     """Map a risk level to the agent/model allowed to run it.
 
     LOW/MEDIUM route directly to gpt-5.6-luna (OpenAI Codex).
@@ -172,6 +172,9 @@ def select_agent_for_risk(risk: RiskLevel) -> AgentSelection:
     execute a HIGH/CRITICAL task with this selection until it has cleared
     the approval gate in :class:`TaskApprovalRegistry`.
     """
+    policy = (execution_policy or "").strip().lower().replace("-", "_")
+    if policy in {"codex_only", "codex"}:
+        return _assert_not_forbidden(_LOW_MEDIUM_AGENT)
     if risk in (RiskLevel.LOW, RiskLevel.MEDIUM):
         return _assert_not_forbidden(_LOW_MEDIUM_AGENT)
     if risk in (RiskLevel.HIGH, RiskLevel.CRITICAL):
@@ -201,10 +204,23 @@ def approval_reason(risk: RiskLevel) -> str:
     return "routine task"
 
 
-def classify_and_select(text: Optional[str]) -> tuple[RiskLevel, AgentSelection]:
+def classify_and_select(text: Optional[str], *, execution_policy: str = "") -> tuple[RiskLevel, AgentSelection]:
     """Convenience: classify risk then select the corresponding agent."""
     risk = classify_task_risk(text)
-    return risk, select_agent_for_risk(risk)
+    return risk, select_agent_for_risk(risk, execution_policy=execution_policy)
+
+
+def infer_execution_policy(text: Optional[str]) -> str:
+    """Recognize an explicit per-task Codex-only instruction.
+
+    This is deliberately narrow: a normal mention of Codex is not a policy,
+    while phrases such as ``use Codex only`` and ``no Claude`` are explicit
+    routing constraints supplied by the user.
+    """
+    lowered = (text or "").lower()
+    if re.search(r"\bcodex\s+only\b|\bonly\s+codex\b|\bno\s+(?:claude|anthropic)\b", lowered):
+        return "codex_only"
+    return ""
 
 
 # --- Task approval registry --------------------------------------------------
@@ -266,6 +282,10 @@ def _persist(route: TaskRoute) -> None:
     """
     try:
         from gateway.task_persistence import upsert_task_row
+        from gateway.task_runtime import get_task_runtime_registry
+
+        _runtime = get_task_runtime_registry().get(route.task_id)
+        _runtime_state = _runtime.snapshot() if _runtime is not None else None
 
         upsert_task_row(
             task_id=route.task_id,
@@ -289,6 +309,7 @@ def _persist(route: TaskRoute) -> None:
             ) else None,
             rejected_at=route.decided_at if route.status == TaskApprovalStatus.REJECTED else None,
             executed_at=route.executed_at,
+            runtime_state=_runtime_state,
         )
     except Exception:
         logger.error(
