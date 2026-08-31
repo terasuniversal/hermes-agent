@@ -19123,6 +19123,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if canonical in {"projects", "project"}:
             return await self._handle_project_command(event)
 
+        if canonical == "crm":
+            return await self._handle_crm_command(event)
+
         if canonical == "loop":
             return await self._handle_loop_command(event)
 
@@ -30261,6 +30264,48 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except LookupError:
             return "Project name is unknown or ambiguous."
         return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
+
+    async def _handle_crm_command(self, event):
+        from gateway.crm_readonly import CRMReadOnly, format_report
+        source = event.source
+        key = self._session_key_for_source(source)
+        crm = CRMReadOnly()
+        args = event.get_command_args().strip()
+        lowered = args.casefold()
+        if lowered.startswith(("create ", "update ", "delete ", "migrate ", "write ", "deploy ", "merge ")):
+            return crm.mutation_message()
+        if lowered.startswith("register "):
+            payload = args[9:].strip()
+            name_match = re.search(r'\bname\s*=\s*(?:"([^"]+)"|([^\s]+))', payload, re.I)
+            root_match = re.search(r'\b(?:root|path|workspace)\s*=\s*(?:"([^"]+)"|([^\s]+))', payload, re.I)
+            if not name_match or not root_match:
+                return 'Usage: /crm register name="TERAS CRM" root="C:\\path\\to\\crm"'
+            name = name_match.group(1) or name_match.group(2)
+            root = root_match.group(1) or root_match.group(2)
+            try:
+                project = await asyncio.to_thread(crm.register, name, root)
+                await asyncio.to_thread(__import__('gateway.project_memory', fromlist=['ProjectMemoryStore']).ProjectMemoryStore().switch, key, name)
+            except (FileNotFoundError, LookupError, ValueError) as exc:
+                return f"CRM blocked: {exc}"
+            return f"CRM registered: {project['project_name']}\nRoot: {project['workspace_root']}"
+        project = await asyncio.to_thread(crm.selected, key)
+        if not project:
+            return "CRM is not registered. Use /crm register with an explicit workspace path."
+        if lowered in {"modules", "roadmap", "blockers", "status", ""}:
+            try:
+                report = await asyncio.to_thread(crm.audit, project["project_id"], None)
+            except (FileNotFoundError, LookupError) as exc:
+                return f"CRM blocked: {exc}"
+            if lowered == "modules":
+                return "\n".join(f"{m['module']}: {m['status']}" for m in report["modules"])
+            return format_report(report)
+        if lowered.startswith("audit "):
+            try:
+                report = await asyncio.to_thread(crm.audit, project["project_id"], args[6:].strip())
+            except (FileNotFoundError, LookupError) as exc:
+                return f"CRM blocked: {exc}"
+            return format_report(report)
+        return "Usage: /crm [status|modules|blockers|roadmap|audit <module>]"
 
     async def _handle_outcome_command(self, event):
         from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request

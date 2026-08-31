@@ -224,6 +224,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("projects", "List registered projects", "Session", busy_policy="dispatch"),
     CommandDef("project", "Show, switch, or register a project", "Session",
                args_hint="[name|status|switch|create|summary]", argument_mode="mixed", busy_policy="dispatch"),
+    CommandDef("crm", "Read-only TERAS CRM status and audits", "Session",
+               args_hint="[status|modules|blockers|roadmap|audit <module>|register]", argument_mode="mixed", busy_policy="dispatch"),
     CommandDef("heartbeat", "Set a recurring prompt that re-enters this session when idle", "Session",
                aliases=("hb",), args_hint="[every <interval> <prompt> | status | pause | resume | clear]",
                subcommands=("status", "pause", "resume", "clear"),
