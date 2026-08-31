@@ -19120,6 +19120,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if canonical == "outcome":
             return await self._handle_outcome_command(event)
 
+        if canonical in {"projects", "project"}:
+            return await self._handle_project_command(event)
+
         if canonical == "loop":
             return await self._handle_loop_command(event)
 
@@ -30167,11 +30170,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     async def _handle_outcome_request(self, event, message_text: str, source, session_key: str):
         from gateway.outcome_mode import (OutcomeStore, ensure_project_root,
                                            extract_project, resolve_unique_project)
+        from gateway.project_memory import ProjectMemoryStore
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
         # Prefer the normalized request, but retain the raw event as a
         # defensive fallback so Telegram tokenization cannot erase a binding.
         project = extract_project(message_text) or extract_project(getattr(event, "text", ""))
+        # "for the selected/current project" is a semantic reference, not a
+        # project name.  Resolve it only through this exact session binding.
+        if project and project.casefold().strip(" .") in {"the selected project", "selected project", "the current project", "current project"}:
+            project = None
+        project_id = None
+        project_context = None
+        if not project:
+            selected = await asyncio.to_thread(ProjectMemoryStore().selected, session_key)
+            if selected:
+                if selected.get("stale") or not Path(selected["workspace_root"]).is_dir():
+                    return "Selected project is unavailable or stale. Choose another project."
+                project = selected["workspace_root"]
+                project_id = selected["project_id"]
+                project_context = await asyncio.to_thread(ProjectMemoryStore().context, project_id, message_text)
         project_root = None
         project_name = project
         if project and (":" in project or "\\" in project or project.startswith("/")):
@@ -30179,19 +30197,70 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             project_name = Path(project_root).name
         elif project:
             match = resolve_unique_project(project, getattr(self, "_outcome_known_projects", []))
+            if not match:
+                candidates = await asyncio.to_thread(ProjectMemoryStore().resolve, project)
+                if len(candidates) == 1:
+                    match = {"root": candidates[0]["workspace_root"], "name": candidates[0]["project_name"], "project_id": candidates[0]["project_id"]}
             if match:
                 project_root = ensure_project_root(match["root"], message_text)
                 project_name = match.get("name") or Path(project_root).name
+                project_id = match.get("project_id")
+                if project_id:
+                    project_context = await asyncio.to_thread(ProjectMemoryStore().context, project_id, message_text)
         outcome = await asyncio.to_thread(
             store.create, session_key=session_key, chat_id=source.chat_id,
             thread_id=getattr(source, "thread_id", None) or "", user_id=source.user_id,
             request=message_text, project_name=project_name, project_root=project_root,
             provider="openai-codex", model="gpt-5.6-luna",
+            project_id=project_id, project_context=project_context,
         )
         if outcome["status"] == "WAITING_FOR_USER":
             return outcome["clarification_question"]
         self._schedule_outcome_run(outcome["outcome_id"], source)
         return f"Outcome accepted: {message_text[:120]}\nStatus: RUNNING\nProgress: 0/3"
+
+    async def _handle_project_command(self, event):
+        """Small Telegram-facing project registry surface; all state is durable."""
+        from gateway.project_memory import ProjectMemoryStore
+        source = event.source
+        session_key = self._session_key_for_source(source)
+        store = ProjectMemoryStore()
+        args = event.get_command_args().strip()
+        if event.get_command() == "projects" or not args:
+            projects = await asyncio.to_thread(store.list)
+            return "\n".join(f"{p['project_name']} — {p['current_status']}" for p in projects) or "No projects registered."
+        lowered = args.casefold()
+        if lowered in {"status", "summary"}:
+            project = await asyncio.to_thread(store.selected, session_key)
+            if not project:
+                return "No project selected."
+            memory = project.get("memory", {})
+            return (f"Project: {project['project_name']}\nPhase: {memory.get('current_phase') or 'Planning'}\n"
+                    f"Current: {memory.get('current_task') or '—'}\nNext: {', '.join(json.loads(memory.get('next_actions') or '[]')) or '—'}")
+        if lowered.startswith("create "):
+            payload = args[7:].strip()
+            path_match = re.search(r'\b(?:path|workspace)\s*=\s*(?:"([^"]+)"|([^\s]+))', payload, re.I)
+            objective_match = re.search(r'\bobjective\s*=\s*(?:"([^"]+)"|(.+))$', payload, re.I)
+            name = payload[:path_match.start()].strip(" ,") if path_match else payload
+            root = (path_match.group(1) or path_match.group(2)) if path_match else None
+            objective = (objective_match.group(1) or objective_match.group(2)) if objective_match else ""
+            if not name or not root:
+                return "Usage: /project create <name> path=\"C:\\path\" [objective=\"...\"]"
+            project = await asyncio.to_thread(store.create, name, root, objective=objective)
+            await asyncio.to_thread(store.switch, session_key, name)
+            return f"Project registered: {project['project_name']}\nRoot: {project['workspace_root']}"
+        if lowered.startswith("switch "):
+            name = args[7:].strip()
+            try:
+                project = await asyncio.to_thread(store.switch, session_key, name)
+            except LookupError:
+                return "Project name is unknown or ambiguous."
+            return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
+        try:
+            project = await asyncio.to_thread(store.switch, session_key, args)
+        except LookupError:
+            return "Project name is unknown or ambiguous."
+        return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
 
     async def _handle_outcome_command(self, event):
         from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request
@@ -30273,6 +30342,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 checks = existing.get("checks_status") or "not inspected"
                 checks_label = "No required checks" if checks == "NO_CHECKS_REQUIRED" else checks
                 merge = "WAITING_FOR_APPROVAL" if checks in {"NO_CHECKS_REQUIRED", "PASS", "OPTIONAL_PASS", "OPTIONAL_PENDING"} else "BLOCKED"
+                from gateway.project_memory import ProjectMemoryStore
+                project = await asyncio.to_thread(ProjectMemoryStore().find_by_root, existing["repository_root"])
+                if project:
+                    await asyncio.to_thread(ProjectMemoryStore().sync_devops, project["project_id"], existing)
                 return (f"Project: {existing['project_name']}\nBranch: {existing['working_branch']}\n"
                         f"GitHub: {existing['status']}\nPR: {existing.get('pr_number') or 'not opened'}\n"
                         f"Checks: {checks_label}\nMerge: {merge}")
@@ -30329,6 +30402,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if current.get("pr_number") and current["status"] == "PR_OPEN":
                 await asyncio.to_thread(engine.inspect_checks, outcome["outcome_id"])
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            from gateway.project_memory import ProjectMemoryStore
+            project_store = ProjectMemoryStore()
+            project = await asyncio.to_thread(project_store.find_by_root, current["repository_root"])
+            if project:
+                await asyncio.to_thread(project_store.sync_devops, project["project_id"], current)
             if current["status"] not in {"COMMITTING", "PUSHING", "PR_OPEN", "WAITING_FOR_CHECKS", "WAITING_FOR_APPROVAL"}:
                 raise RuntimeError(f"DevOps resume stopped at {current['status']}")
             return (f"DevOps outcome {outcome['outcome_id']} ready.\n"
@@ -30376,9 +30454,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if root:
                         register_task_env_overrides(child["task_id"], {"cwd": root, "cwd_source": "session"})
                     try:
+                        memory_context = ""
+                        if root:
+                            from gateway.project_memory import ProjectMemoryStore
+                            project_store = ProjectMemoryStore()
+                            project = await asyncio.to_thread(project_store.find_by_root, root)
+                            if project:
+                                bounded = await asyncio.to_thread(project_store.context, project["project_id"], child["objective"])
+                                memory_context = "\nCompact project memory (facts only): " + json.dumps(bounded, ensure_ascii=False)
                         result = await self._run_agent(
                             child["objective"],
-                            f"The authoritative project root for this outcome is {root}. All writes must remain under it.",
+                            f"The authoritative project root for this outcome is {root}. All writes must remain under it.{memory_context}",
                             [], source, key, session_key=key, task_runtime_task_id=child["task_id"],
                         )
                     finally:
@@ -30392,6 +30478,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except asyncio.CancelledError:
             store.fail(outcome_id, "Outcome execution interrupted")
             raise
+        from gateway.project_memory import ProjectMemoryStore
+        completed = store.get(outcome_id) or {}
+        project_store = ProjectMemoryStore()
+        project = project_store.get(completed["project_id"]) if completed.get("project_id") else None
+        if project and result.get("status") == "COMPLETED":
+            artifacts = json.loads(completed.get("verified_artifacts") or "[]")
+            await asyncio.to_thread(project_store.record_outcome_completion, project["project_id"], outcome_id, artifacts)
+        elif project and result.get("status") in {"FAILED", "CANCELLED", "WAITING_FOR_USER", "WAITING_FOR_APPROVAL"}:
+            label = {"FAILED": "Outcome failed", "CANCELLED": "Outcome cancelled", "WAITING_FOR_USER": "Waiting for user", "WAITING_FOR_APPROVAL": "Waiting for approval"}[result["status"]]
+            await asyncio.to_thread(project_store.update_state, project["project_id"], current_status=label, current_phase=result["status"], current_task=completed.get("error_message") or completed.get("clarification_question") or completed.get("approval_reason"))
         if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
             adapter = self._adapter_for_source(source)
             if adapter:

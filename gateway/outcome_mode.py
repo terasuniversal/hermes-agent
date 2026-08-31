@@ -41,9 +41,10 @@ def _connect() -> sqlite3.Connection:
                  "completion_summary TEXT, error_message TEXT, clarification_question TEXT, "
                  "approval_reason TEXT, provider TEXT, model TEXT, delivery_status TEXT NOT NULL DEFAULT 'pending', "
                  "delivery_attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
-                 "completed_at REAL, expected_artifacts TEXT NOT NULL DEFAULT '[]', verified_artifacts TEXT NOT NULL DEFAULT '[]')")
+                 "completed_at REAL, expected_artifacts TEXT NOT NULL DEFAULT '[]', verified_artifacts TEXT NOT NULL DEFAULT '[]', "
+                 "project_id TEXT, project_context TEXT)")
     columns = {row[1] for row in conn.execute("PRAGMA table_info(telegram_outcomes)")}
-    for name, definition in (("expected_artifacts", "TEXT NOT NULL DEFAULT '[]'"), ("verified_artifacts", "TEXT NOT NULL DEFAULT '[]'")):
+    for name, definition in (("expected_artifacts", "TEXT NOT NULL DEFAULT '[]'"), ("verified_artifacts", "TEXT NOT NULL DEFAULT '[]'"), ("project_id", "TEXT"), ("project_context", "TEXT")):
         if name not in columns:
             conn.execute(f"ALTER TABLE telegram_outcomes ADD COLUMN {name} {definition}")
     conn.execute("CREATE TABLE IF NOT EXISTS telegram_outcome_tasks ("
@@ -125,6 +126,9 @@ def expected_artifacts(request: str) -> list[str]:
         expected.append("hello.txt")
     if "completion report" in value or "completion-report" in value:
         expected.append("completion-report.md")
+    for filename in re.findall(r"\b[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:txt|md)\b", request or "", re.I):
+        if filename.lower() not in {item.lower() for item in expected} and filename.lower() not in {"readme.md", "completion-report.md"}:
+            expected.append(filename)
     return expected
 
 
@@ -162,6 +166,11 @@ def execute_simple_files(task: dict[str, Any], outcome: dict[str, Any]) -> str:
             if relative in json.loads(outcome.get("expected_artifacts") or "[]"):
                 target = assert_write_is_within_root(str(root_path / relative), root)
                 target.write_text(content, encoding="utf-8")
+        known = set(files)
+        for relative in json.loads(outcome.get("expected_artifacts") or "[]"):
+            if relative not in known:
+                target = assert_write_is_within_root(str(root_path / relative), root)
+                target.write_text("Created by the Hermes outcome fast path.\n", encoding="utf-8")
         return "created requested artifacts"
     if task["ordinal"] == 2:
         return ", ".join(verify_artifacts(outcome)) or "root verified"
@@ -232,14 +241,15 @@ def build_plan(goal: str) -> list[dict[str, Any]]:
 class OutcomeStore:
     def create(self, *, session_key: str, chat_id: str, thread_id: str, user_id: str, request: str,
                project_name: Optional[str], project_root: Optional[str] = None, repository: Optional[str] = None,
-               provider: str = "openai-codex", model: str = "") -> dict[str, Any]:
+               provider: str = "openai-codex", model: str = "", project_id: Optional[str] = None,
+               project_context: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         project_root = normalize_project_root(project_root)
         oid, now = f"out_{uuid.uuid4().hex}", _now()
         status = "READY" if project_root else "WAITING_FOR_USER"
         question = "Which project should I use? Send the project name or full path." if not project_root else None
         with _LOCK, _connect() as conn:
-            conn.execute("INSERT INTO telegram_outcomes (outcome_id,platform,chat_id,thread_id,session_key,user_id,project_name,project_root,repository,original_request,normalized_goal,status,current_task_id,completion_summary,error_message,clarification_question,approval_reason,provider,model,delivery_status,delivery_attempts,created_at,updated_at,completed_at,expected_artifacts,verified_artifacts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None, json.dumps(expected_artifacts(request)), "[]"))
+            conn.execute("INSERT INTO telegram_outcomes (outcome_id,platform,chat_id,thread_id,session_key,user_id,project_name,project_root,repository,original_request,normalized_goal,status,current_task_id,completion_summary,error_message,clarification_question,approval_reason,provider,model,delivery_status,delivery_attempts,created_at,updated_at,completed_at,expected_artifacts,verified_artifacts,project_id,project_context) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (oid, "telegram", str(chat_id), str(thread_id or ""), session_key, str(user_id or ""), project_name, project_root, repository, request, request, status, None, None, None, question, None, provider, model, "pending", 0, now, now, None, json.dumps(expected_artifacts(request)), "[]", project_id, json.dumps(project_context, ensure_ascii=False) if project_context else None))
             if project_root:
                 for i, item in enumerate(build_plan(request)):
                     conn.execute("INSERT INTO telegram_outcome_tasks (task_id,outcome_id,ordinal,title,objective,status,dependencies,risk_level,route,provider,model,attempt_count,result_summary,error_message,created_at,updated_at,started_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
