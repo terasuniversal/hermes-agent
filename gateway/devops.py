@@ -53,7 +53,7 @@ def _connect() -> sqlite3.Connection:
         mergeability TEXT, approval_required INTEGER NOT NULL DEFAULT 1,
         error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
     existing = {row[1] for row in conn.execute("PRAGMA table_info(telegram_devops_outcomes)")}
-    for name, definition in (("implementation_started_at", "REAL"), ("implementation_finished_at", "REAL"), ("owned_paths", "TEXT NOT NULL DEFAULT '[]'"), ("commit_message", "TEXT"), ("commit_at", "REAL")):
+    for name, definition in (("implementation_started_at", "REAL"), ("implementation_finished_at", "REAL"), ("owned_paths", "TEXT NOT NULL DEFAULT '[]'"), ("commit_message", "TEXT"), ("commit_at", "REAL"), ("initial_dirty_snapshot", "TEXT"), ("baseline_recovery_reason", "TEXT")):
         if name not in existing:
             conn.execute(f"ALTER TABLE telegram_devops_outcomes ADD COLUMN {name} {definition}")
     return conn
@@ -230,7 +230,7 @@ class DevOpsStore:
             return dict(row) if row else None
 
     def update(self, outcome_id: str, status: str, **fields: Any) -> None:
-        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "commit_message", "commit_at", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch", "implementation_started_at", "implementation_finished_at", "owned_paths"}
+        allowed = {"dirty_snapshot", "initial_dirty_snapshot", "baseline_recovery_reason", "validation_commands", "validation_results", "commit_sha", "commit_message", "commit_at", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch", "implementation_started_at", "implementation_finished_at", "owned_paths"}
         fields = {k: v for k, v in fields.items() if k in allowed}
         fields["status"], fields["updated_at"] = status, _now()
         with _connect() as conn:
@@ -289,7 +289,10 @@ class DevOpsEngine:
         # Refresh the snapshot without regressing a resumable workflow.  A
         # restarted/retried command may select an IMPLEMENTING or later row;
         # preflight is observational and must not send it back to PLANNING.
-        self.store.update(outcome_id, row.get("status", "PLANNING"), dirty_snapshot=json.dumps(list(result.dirty_files)))
+        update_fields = {"dirty_snapshot": json.dumps(list(result.dirty_files))}
+        if row.get("initial_dirty_snapshot") is None:
+            update_fields["initial_dirty_snapshot"] = json.dumps(list(result.dirty_files))
+        self.store.update(outcome_id, row.get("status", "PLANNING"), **update_fields)
         if result.dirty_files:
             self.store.update(outcome_id, "BLOCKED", error_message="Unrelated dirty worktree changes require review")
             raise RuntimeError("repository has unrelated dirty changes")
@@ -412,6 +415,9 @@ class DevOpsEngine:
         selected_keys = {_canonical_repo_path(root, relative) for relative in paths}
         if selected_keys != owned_keys:
             raise RuntimeError("commit paths do not match persisted outcome ownership")
+        if self._repair_legacy_baseline(row, root, owned_keys):
+            row = self.store.get(outcome_id) or row
+            dirty_before = _canonical_path_set(root, json.loads(row["dirty_snapshot"] or "[]"))
         if row.get("commit_sha"):
             sha = str(row["commit_sha"])
             self.store.update(outcome_id, "PUSHING", commit_sha=sha, commit_at=row.get("commit_at") or _now())
@@ -448,6 +454,31 @@ class DevOpsEngine:
         sha = _git(root, "rev-parse", "HEAD")
         self.store.update(outcome_id, "PUSHING", commit_sha=sha, commit_message=message[:120], commit_at=_now())
         return sha
+
+    def _repair_legacy_baseline(self, row: dict[str, Any], root: Path, owned_keys: set[str]) -> bool:
+        """Repair only the known pre-provenance contamination shape."""
+        if row.get("initial_dirty_snapshot") is not None or not owned_keys:
+            return False
+        if _canonical_path_set(root, json.loads(row.get("dirty_snapshot") or "[]")) != owned_keys:
+            return False
+        if not row.get("implementation_started_at") or not row.get("implementation_finished_at"):
+            return False
+        validation = json.loads(row.get("validation_results") or "[]")
+        if not validation or any(not item.get("passed") for item in validation):
+            return False
+        if _git(root, "branch", "--show-current") != row.get("working_branch"):
+            return False
+        current = _canonical_path_set(root, _dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines()))
+        if current != owned_keys:
+            return False
+        self.store.update(
+            row["outcome_id"],
+            "COMMITTING",
+            dirty_snapshot="[]",
+            initial_dirty_snapshot="[]",
+            baseline_recovery_reason="Proven legacy owned-path contamination repaired from implementation and validation provenance",
+        )
+        return True
 
     def push(self, outcome_id: str) -> str:
         row = self.store.get(outcome_id)

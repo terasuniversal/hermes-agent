@@ -243,6 +243,45 @@ def test_persisted_commit_sha_resumes_to_pushing_without_new_commit(monkeypatch,
     assert updates[-1][0][1] == "PUSHING"
 
 
+def test_proven_legacy_owned_baseline_contamination_is_repaired(tmp_path, monkeypatch):
+    devops._git(tmp_path, "init", "-b", "feat/test")
+    devops._git(tmp_path, "config", "user.email", "test@example.invalid")
+    devops._git(tmp_path, "config", "user.name", "Hermes Test")
+    (tmp_path / "v4-test.txt").write_text("Hermes V4 DevOps PASS", encoding="utf-8")
+    store = devops.DevOpsStore()
+    row = {
+        "outcome_id": "x", "status": "COMMITTING", "repository_root": str(tmp_path),
+        "working_branch": "feat/test", "dirty_snapshot": '["v4-test.txt"]',
+        "owned_paths": '["v4-test.txt"]', "implementation_started_at": 1.0,
+        "implementation_finished_at": 2.0,
+        "validation_results": '[{"name":"artifact:v4-test.txt","passed":true}, {"name":"scoped-worktree","passed":true}]',
+    }
+    monkeypatch.setattr(store, "get", lambda _: row)
+    updates = []
+    monkeypatch.setattr(store, "update", lambda *args, **kwargs: updates.append((args, kwargs)))
+    assert devops.DevOpsEngine(store)._repair_legacy_baseline(row, tmp_path, {"v4-test.txt"})
+    assert updates[-1][1]["dirty_snapshot"] == "[]"
+    assert updates[-1][1]["initial_dirty_snapshot"] == "[]"
+
+
+def test_legacy_contamination_with_unexpected_dirty_path_does_not_repair(tmp_path, monkeypatch):
+    devops._git(tmp_path, "init", "-b", "feat/test")
+    devops._git(tmp_path, "config", "user.email", "test@example.invalid")
+    devops._git(tmp_path, "config", "user.name", "Hermes Test")
+    (tmp_path / "v4-test.txt").write_text("Hermes V4 DevOps PASS", encoding="utf-8")
+    (tmp_path / "unrelated.txt").write_text("user", encoding="utf-8")
+    row = {
+        "outcome_id": "x", "status": "COMMITTING", "repository_root": str(tmp_path),
+        "working_branch": "feat/test", "dirty_snapshot": '["v4-test.txt"]',
+        "owned_paths": '["v4-test.txt"]', "implementation_started_at": 1.0,
+        "implementation_finished_at": 2.0,
+        "validation_results": '[{"passed":true}]',
+    }
+    store = devops.DevOpsStore()
+    monkeypatch.setattr(store, "get", lambda _: row)
+    assert not devops.DevOpsEngine(store)._repair_legacy_baseline(row, tmp_path, {"v4-test.txt"})
+
+
 def test_dirty_preflight_blocks_without_mutation(monkeypatch):
     store = devops.DevOpsStore()
     row = {"outcome_id": "x", "repository_root": "C:/repo", "remote": "origin"}
