@@ -221,7 +221,7 @@ def test_implementation_without_scoped_change_blocks(monkeypatch):
 
 def test_commit_owned_rejects_outside_root(monkeypatch, tmp_path):
     store = devops.DevOpsStore()
-    row = {"outcome_id": "x", "repository_root": str(tmp_path), "dirty_snapshot": "[]"}
+    row = {"outcome_id": "x", "status": "COMMITTING", "repository_root": str(tmp_path), "dirty_snapshot": "[]", "owned_paths": "[\"../outside.txt\"]"}
     monkeypatch.setattr(store, "get", lambda _: row)
     engine = devops.DevOpsEngine(store)
     with pytest.raises(PermissionError):

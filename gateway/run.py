@@ -30285,6 +30285,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if current["status"] == "VALIDATING":
                 await asyncio.to_thread(engine.validate_artifact_change, outcome["outcome_id"])
                 current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] == "COMMITTING":
+                owned = json.loads(current.get("owned_paths") or "[]")
+                await asyncio.to_thread(
+                    engine.commit_owned,
+                    outcome["outcome_id"],
+                    owned,
+                    "test: add V4 DevOps sandbox file",
+                )
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] == "PUSHING":
+                await asyncio.to_thread(engine.push, outcome["outcome_id"])
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current["status"] == "PUSHING" and not current.get("pr_number"):
+                await asyncio.to_thread(
+                    engine.open_pr,
+                    outcome["outcome_id"],
+                    title="test: add V4 DevOps sandbox file",
+                    body="Harmless disposable sandbox change created by Hermes V4.\n\n"
+                         "Validation: artifact/content and scoped worktree checks passed.",
+                )
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
+            if current.get("pr_number") and current["status"] == "PR_OPEN":
+                await asyncio.to_thread(engine.inspect_checks, outcome["outcome_id"])
+                current = await asyncio.to_thread(store.get, outcome["outcome_id"])
             if current["status"] not in {"COMMITTING", "PUSHING", "PR_OPEN", "WAITING_FOR_CHECKS", "WAITING_FOR_APPROVAL"}:
                 raise RuntimeError(f"DevOps resume stopped at {current['status']}")
             return (f"DevOps outcome {outcome['outcome_id']} ready.\n"

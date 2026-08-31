@@ -53,7 +53,7 @@ def _connect() -> sqlite3.Connection:
         mergeability TEXT, approval_required INTEGER NOT NULL DEFAULT 1,
         error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
     existing = {row[1] for row in conn.execute("PRAGMA table_info(telegram_devops_outcomes)")}
-    for name, definition in (("implementation_started_at", "REAL"), ("implementation_finished_at", "REAL"), ("owned_paths", "TEXT NOT NULL DEFAULT '[]'")):
+    for name, definition in (("implementation_started_at", "REAL"), ("implementation_finished_at", "REAL"), ("owned_paths", "TEXT NOT NULL DEFAULT '[]'"), ("commit_message", "TEXT"), ("commit_at", "REAL")):
         if name not in existing:
             conn.execute(f"ALTER TABLE telegram_devops_outcomes ADD COLUMN {name} {definition}")
     return conn
@@ -230,7 +230,7 @@ class DevOpsStore:
             return dict(row) if row else None
 
     def update(self, outcome_id: str, status: str, **fields: Any) -> None:
-        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch", "implementation_started_at", "implementation_finished_at", "owned_paths"}
+        allowed = {"dirty_snapshot", "validation_commands", "validation_results", "commit_sha", "commit_message", "commit_at", "pr_number", "pr_url", "checks_status", "mergeability", "error_message", "working_branch", "implementation_started_at", "implementation_finished_at", "owned_paths"}
         fields = {k: v for k, v in fields.items() if k in allowed}
         fields["status"], fields["updated_at"] = status, _now()
         with _connect() as conn:
@@ -403,8 +403,28 @@ class DevOpsEngine:
         row = self.store.get(outcome_id)
         if not row:
             raise ValueError("unknown DevOps outcome")
+        if row.get("status") != "COMMITTING":
+            raise RuntimeError(f"commit not allowed from {row.get('status')}")
         root = Path(row["repository_root"])
         dirty_before = _canonical_path_set(root, json.loads(row["dirty_snapshot"] or "[]"))
+        owned = tuple(json.loads(row.get("owned_paths") or "[]"))
+        owned_keys = _canonical_path_set(root, owned)
+        selected_keys = {_canonical_repo_path(root, relative) for relative in paths}
+        if selected_keys != owned_keys:
+            raise RuntimeError("commit paths do not match persisted outcome ownership")
+        if row.get("commit_sha"):
+            return str(row["commit_sha"])
+        # Recover a crash after git commit but before durable persistence by
+        # recognizing an exact HEAD containing only the owned artifact.
+        head_paths = set(_git(root, "show", "--format=", "--name-only", "HEAD").splitlines())
+        head_keys = _canonical_path_set(root, head_paths) if head_paths else set()
+        if head_keys == owned_keys and all((_relative_safe_path(root, p).is_file() for p in owned)):
+            sha = _git(root, "rev-parse", "HEAD")
+            self.store.update(outcome_id, "PUSHING", commit_sha=sha, commit_message=message[:120], commit_at=_now())
+            return sha
+        current = _canonical_path_set(root, _dirty_paths(_git(root, "status", "--porcelain", "--untracked-files=all").splitlines()))
+        if (current - dirty_before - owned_keys) or not owned_keys:
+            raise RuntimeError("unrelated dirty worktree changes require review")
         selected = []
         for relative in paths:
             candidate = (root / relative).resolve(strict=False)
@@ -424,7 +444,7 @@ class DevOpsEngine:
         _git(root, "add", "-f", "--", *selected)
         _git(root, "commit", "-m", message[:120])
         sha = _git(root, "rev-parse", "HEAD")
-        self.store.update(outcome_id, "COMMITTING", commit_sha=sha)
+        self.store.update(outcome_id, "PUSHING", commit_sha=sha, commit_message=message[:120], commit_at=_now())
         return sha
 
     def push(self, outcome_id: str) -> str:
