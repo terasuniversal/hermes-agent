@@ -30180,7 +30180,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return f"Outcome accepted: {message_text[:120]}\nStatus: RUNNING\nProgress: 0/3"
 
     async def _handle_outcome_command(self, event):
-        from gateway.outcome_mode import OutcomeEngine, OutcomeStore
+        from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request
         source = event.source
         key = self._session_key_for_source(source)
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
@@ -30219,34 +30219,45 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         task.add_done_callback(running.discard)
 
     async def _run_outcome(self, outcome_id: str, source) -> None:
-        from gateway.outcome_mode import OutcomeEngine, OutcomeStore
+        from gateway.outcome_mode import (
+            OutcomeEngine, OutcomeStore, execute_simple_files,
+            is_simple_outcome_request,
+        )
         store = getattr(self, "_outcome_store", None) or OutcomeStore()
         self._outcome_store = store
 
-        def execute(child, outcome):
+        if is_simple_outcome_request((store.get(outcome_id) or {}).get("original_request", "")):
+            def execute(child, outcome):
+                return execute_simple_files(child, outcome)
+        else:
+            def execute(child, outcome):
             # OutcomeEngine runs in a worker thread.  Re-enter the existing
             # agent path in that thread with a fresh event loop; this keeps the
             # plan sequential while preserving the core tool/risk/runtime
             # safeguards and avoids serializing a coroutine across a pause.
-            async def _child_turn():
-                key = outcome["session_key"]
-                from tools.terminal_tool import register_task_env_overrides, clear_task_env_overrides
-                root = outcome.get("project_root")
-                if root:
-                    register_task_env_overrides(child["task_id"], {"cwd": root, "cwd_source": "session"})
-                try:
-                    result = await self._run_agent(
-                        child["objective"],
-                        f"The authoritative project root for this outcome is {root}. All writes must remain under it.",
-                        [], source, key, session_key=key, task_runtime_task_id=child["task_id"],
-                    )
-                finally:
+                async def _child_turn():
+                    key = outcome["session_key"]
+                    from tools.terminal_tool import register_task_env_overrides, clear_task_env_overrides
+                    root = outcome.get("project_root")
                     if root:
-                        clear_task_env_overrides(child["task_id"])
-                return result.get("final_response", "completed") if isinstance(result, dict) else str(result)
-            return asyncio.run(_child_turn())
+                        register_task_env_overrides(child["task_id"], {"cwd": root, "cwd_source": "session"})
+                    try:
+                        result = await self._run_agent(
+                            child["objective"],
+                            f"The authoritative project root for this outcome is {root}. All writes must remain under it.",
+                            [], source, key, session_key=key, task_runtime_task_id=child["task_id"],
+                        )
+                    finally:
+                        if root:
+                            clear_task_env_overrides(child["task_id"])
+                    return result.get("final_response", "completed") if isinstance(result, dict) else str(result)
+                return asyncio.run(_child_turn())
 
-        result = await asyncio.to_thread(OutcomeEngine(store, execute).run, outcome_id)
+        try:
+            result = await asyncio.to_thread(OutcomeEngine(store, execute).run, outcome_id)
+        except asyncio.CancelledError:
+            store.fail(outcome_id, "Outcome execution interrupted")
+            raise
         if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
             adapter = self._adapter_for_source(source)
             if adapter:

@@ -1,6 +1,7 @@
 from gateway.outcome_mode import (OutcomeEngine, OutcomeStore, assert_write_is_within_root,
                                    build_plan, ensure_project_root, extract_project,
-                                   is_outcome_request)
+                                   execute_simple_files, is_outcome_request,
+                                   is_simple_outcome_request)
 
 
 def _store(tmp_path, monkeypatch):
@@ -29,6 +30,24 @@ def test_explicit_nonexistent_root_is_created_and_authoritative(tmp_path, monkey
     assert root and (tmp_path / "sandbox-v3").is_dir()
     assert outcome["project_root"] == str((tmp_path / "sandbox-v3").resolve())
     assert "sandbox-v3" in outcome["project_root"]
+
+
+def test_simple_fast_path_creates_and_verifies_requested_artifacts(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    request = "Create a small demo project with a README, a simple hello.txt file, and a short completion report"
+    assert is_simple_outcome_request(request)
+    root = ensure_project_root(str(tmp_path / "sandbox-v3"), request)
+    outcome = store.create(session_key="fast", chat_id="1", thread_id="", user_id="u",
+                           request=request, project_name="sandbox-v3", project_root=root)
+    result = OutcomeEngine(store, execute_simple_files).run(outcome["outcome_id"])
+    assert result["status"] == "COMPLETED"
+    assert (tmp_path / "sandbox-v3" / "README.md").is_file()
+    assert (tmp_path / "sandbox-v3" / "hello.txt").is_file()
+    assert (tmp_path / "sandbox-v3" / "completion-report.md").is_file()
+
+
+def test_non_simple_outcome_does_not_use_fast_path():
+    assert not is_simple_outcome_request("Create a repo refactor and deploy it to production")
 
 
 def test_writes_outside_bound_root_are_blocked(tmp_path):

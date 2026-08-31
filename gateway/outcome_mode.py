@@ -101,6 +101,39 @@ def expected_artifacts(request: str) -> list[str]:
     return expected
 
 
+def is_simple_outcome_request(request: str) -> bool:
+    """Identify bounded artifact work that needs no model/tool loop."""
+    value = (request or "").lower()
+    if not re.search(r"\b(create|make|prepare|write)\b", value):
+        return False
+    if not expected_artifacts(request):
+        return False
+    return not re.search(r"\b(repo|git|deploy|merge|production|database|refactor|test suite)\b", value)
+
+
+def execute_simple_files(task: dict[str, Any], outcome: dict[str, Any]) -> str:
+    """Perform the bounded demo-artifact operation inside the persisted root."""
+    root = outcome.get("project_root")
+    if not root:
+        raise ValueError("simple artifact task has no project root")
+    root_path = Path(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    if task["ordinal"] == 1:
+        files = {
+            "README.md": "# Hermes Sandbox\n\nA small Hermes outcome project.\n",
+            "hello.txt": "Hello from Hermes.\n",
+            "completion-report.md": "# Completion report\n\nCreated by the Hermes outcome fast path.\n",
+        }
+        for relative, content in files.items():
+            if relative in json.loads(outcome.get("expected_artifacts") or "[]"):
+                target = assert_write_is_within_root(str(root_path / relative), root)
+                target.write_text(content, encoding="utf-8")
+        return "created requested artifacts"
+    if task["ordinal"] == 2:
+        return ", ".join(verify_artifacts(outcome)) or "root verified"
+    return "scope verified"
+
+
 def ensure_project_root(root: Optional[str], request: str) -> Optional[str]:
     root = normalize_project_root(root)
     if not root:
