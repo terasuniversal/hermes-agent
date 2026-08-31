@@ -1,0 +1,184 @@
+"""Compact, project-scoped durable memory for gateway workflows.
+
+This is deliberately separate from conversation history: projects are named
+records, and the context builder returns bounded facts only.  No ambient cwd
+or model reasoning is persisted here.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from hermes_constants import get_hermes_home
+
+MAX_TEXT = 4000
+MAX_ITEMS = 12
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _db() -> sqlite3.Connection:
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(home / "state.db", timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS hermes_projects (
+      project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]',
+      project_type TEXT NOT NULL DEFAULT 'generic', workspace_root TEXT NOT NULL,
+      repository_root TEXT, remote_repository TEXT, default_branch TEXT, current_status TEXT NOT NULL DEFAULT 'PLANNING',
+      active INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+      last_verified_at REAL, source_commit TEXT, stale INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS hermes_project_memory (
+      project_id TEXT PRIMARY KEY, objective TEXT, current_phase TEXT, current_task TEXT,
+      architecture_summary TEXT, key_modules TEXT NOT NULL DEFAULT '[]', decisions TEXT NOT NULL DEFAULT '[]',
+      constraints TEXT NOT NULL DEFAULT '[]', risk_rules TEXT NOT NULL DEFAULT '[]', current_branch TEXT,
+      current_pr TEXT, known_blockers TEXT NOT NULL DEFAULT '[]', next_actions TEXT NOT NULL DEFAULT '[]',
+      working_summary TEXT, updated_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS hermes_project_decisions (
+      decision_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL,
+      decision_date REAL NOT NULL, scope TEXT, status TEXT NOT NULL DEFAULT 'accepted', created_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS hermes_project_milestones (
+      milestone_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'completed', completed_at REAL, created_at REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS hermes_project_bindings (
+      session_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at REAL NOT NULL
+    );
+    """)
+    return conn
+
+
+def _root(value: str) -> str:
+    if not value or not str(value).strip():
+        raise ValueError("workspace path is required")
+    return str(Path(value.strip().strip('`"')).expanduser().resolve(strict=False))
+
+
+def _json(value: Any) -> str:
+    return json.dumps(list(value or [])[:MAX_ITEMS], ensure_ascii=False)
+
+
+def _dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+    return dict(row) if row else None
+
+
+class ProjectMemoryStore:
+    def create(self, name: str, workspace_root: str, *, aliases=None, project_type="generic",
+               repository_root=None, remote_repository=None, default_branch=None, objective="") -> dict[str, Any]:
+        root = _root(workspace_root)
+        now = _now()
+        project_id = f"project_{uuid.uuid4().hex}"
+        with _db() as conn:
+            conn.execute("INSERT INTO hermes_projects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (project_id, name.strip(), _json(aliases), project_type, root,
+                          repository_root, remote_repository, default_branch, "PLANNING", 1,
+                          now, now, None, None, 0))
+            conn.execute("INSERT INTO hermes_project_memory VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (project_id, objective[:MAX_TEXT], "Planning", None, None, "[]", "[]", "[]", "[]",
+                          None, None, "[]", "[]", objective[:MAX_TEXT], now))
+        return self.get(project_id)  # type: ignore[return-value]
+
+    def get(self, project_id: str) -> Optional[dict[str, Any]]:
+        with _db() as conn:
+            row = conn.execute("SELECT * FROM hermes_projects WHERE project_id=?", (project_id,)).fetchone()
+            item = _dict(row)
+            if item:
+                memory = conn.execute("SELECT * FROM hermes_project_memory WHERE project_id=?", (project_id,)).fetchone()
+                item["memory"] = _dict(memory) or {}
+            return item
+
+    def list(self, active_only=True) -> list[dict[str, Any]]:
+        with _db() as conn:
+            clause = " WHERE active=1" if active_only else ""
+            return [dict(r) for r in conn.execute("SELECT * FROM hermes_projects" + clause + " ORDER BY project_name COLLATE NOCASE")]
+
+    def resolve(self, name: str) -> list[dict[str, Any]]:
+        needle = (name or "").strip().casefold()
+        matches = []
+        for item in self.list():
+            aliases = {str(x).casefold() for x in json.loads(item["aliases"] or "[]")}
+            if needle in {item["project_name"].casefold(), Path(item["workspace_root"]).name.casefold()} | aliases:
+                matches.append(item)
+        return matches
+
+    def find_by_root(self, workspace_root: str) -> Optional[dict[str, Any]]:
+        root = _root(workspace_root)
+        with _db() as conn:
+            return _dict(conn.execute("SELECT * FROM hermes_projects WHERE workspace_root=? AND active=1 LIMIT 1", (root,)).fetchone())
+
+    def switch(self, session_key: str, name: str) -> dict[str, Any]:
+        matches = self.resolve(name)
+        if len(matches) != 1:
+            raise LookupError("project is ambiguous or unknown")
+        with _db() as conn:
+            conn.execute("INSERT INTO hermes_project_bindings VALUES (?,?,?) ON CONFLICT(session_key) DO UPDATE SET project_id=excluded.project_id, updated_at=excluded.updated_at", (session_key, matches[0]["project_id"], _now()))
+        return self.get(matches[0]["project_id"])  # type: ignore[return-value]
+
+    def selected(self, session_key: str) -> Optional[dict[str, Any]]:
+        with _db() as conn:
+            row = conn.execute("SELECT project_id FROM hermes_project_bindings WHERE session_key=?", (session_key,)).fetchone()
+        return self.get(row[0]) if row else None
+
+    def update_state(self, project_id: str, **fields: Any) -> None:
+        project_fields = {"current_status", "current_branch", "current_pr", "last_verified_at", "source_commit", "stale"}
+        memory_fields = {"objective", "current_phase", "current_task", "architecture_summary", "working_summary"}
+        now = _now()
+        with _db() as conn:
+            p = {k: v for k, v in fields.items() if k in project_fields}
+            if p:
+                p["updated_at"] = now
+                conn.execute("UPDATE hermes_projects SET " + ",".join(f"{k}=?" for k in p) + " WHERE project_id=?", (*p.values(), project_id))
+            m = {k: (None if v is None else str(v)[:MAX_TEXT]) for k, v in fields.items() if k in memory_fields}
+            if m:
+                m["updated_at"] = now
+                conn.execute("UPDATE hermes_project_memory SET " + ",".join(f"{k}=?" for k in m) + " WHERE project_id=?", (*m.values(), project_id))
+
+    def add_decision(self, project_id: str, title: str, summary: str, scope="") -> str:
+        decision_id = f"decision_{uuid.uuid4().hex}"
+        with _db() as conn:
+            conn.execute("INSERT INTO hermes_project_decisions VALUES (?,?,?,?,?,?,?,?)", (decision_id, project_id, title[:200], summary[:MAX_TEXT], _now(), scope[:200], "accepted", _now()))
+        return decision_id
+
+    def add_milestone(self, project_id: str, title: str, summary: str) -> str:
+        milestone_id = f"milestone_{uuid.uuid4().hex}"
+        with _db() as conn:
+            conn.execute("INSERT INTO hermes_project_milestones VALUES (?,?,?,?,?,?,?)", (milestone_id, project_id, title[:200], summary[:MAX_TEXT], "completed", _now(), _now()))
+        return milestone_id
+
+    def context(self, project_id: str, query="", *, max_chars=6000) -> dict[str, Any]:
+        project = self.get(project_id)
+        if not project:
+            raise KeyError(project_id)
+        with _db() as conn:
+            decisions = [dict(r) for r in conn.execute("SELECT title,summary,scope FROM hermes_project_decisions WHERE project_id=? ORDER BY decision_date DESC LIMIT ?", (project_id, MAX_ITEMS))]
+            milestones = [dict(r) for r in conn.execute("SELECT title,summary,status FROM hermes_project_milestones WHERE project_id=? ORDER BY completed_at DESC LIMIT ?", (project_id, MAX_ITEMS))]
+        result = {"project": {k: project.get(k) for k in ("project_id", "project_name", "project_type", "workspace_root", "repository_root", "remote_repository", "default_branch", "current_status", "current_branch", "current_pr", "stale")}, "memory": project.get("memory", {}), "decisions": decisions, "milestones": milestones, "metrics": {"context_chars": 0, "full_repo_scan_avoided": True, "targeted_files_inspected": 0}}
+        encoded = json.dumps(result, ensure_ascii=False)
+        if len(encoded) > max_chars:
+            result["memory"] = {k: v for k, v in result["memory"].items() if k in {"objective", "current_phase", "current_task", "working_summary"}}
+            result["decisions"] = decisions[:3]
+            result["milestones"] = milestones[:3]
+            encoded = json.dumps(result, ensure_ascii=False)[:max_chars]
+        result["metrics"]["context_chars"] = len(encoded)
+        return result
+
+    def search(self, project_id: str, query: str) -> list[dict[str, Any]]:
+        needle = f"%{query}%"
+        with _db() as conn:
+            rows = conn.execute("SELECT 'decision' kind,title,summary FROM hermes_project_decisions WHERE project_id=? AND (title LIKE ? OR summary LIKE ?) UNION ALL SELECT 'milestone',title,summary FROM hermes_project_milestones WHERE project_id=? AND (title LIKE ? OR summary LIKE ?) LIMIT ?", (project_id, needle, needle, project_id, needle, needle, MAX_ITEMS)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def selected_project(session_key: str) -> Optional[dict[str, Any]]:
+    return ProjectMemoryStore().selected(session_key)

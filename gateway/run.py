@@ -19120,6 +19120,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if canonical == "outcome":
             return await self._handle_outcome_command(event)
 
+        if canonical in {"projects", "project"}:
+            return await self._handle_project_command(event)
+
         if canonical == "loop":
             return await self._handle_loop_command(event)
 
@@ -30172,6 +30175,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Prefer the normalized request, but retain the raw event as a
         # defensive fallback so Telegram tokenization cannot erase a binding.
         project = extract_project(message_text) or extract_project(getattr(event, "text", ""))
+        if not project:
+            from gateway.project_memory import ProjectMemoryStore
+            selected = await asyncio.to_thread(ProjectMemoryStore().selected, session_key)
+            if selected:
+                project = selected["workspace_root"]
         project_root = None
         project_name = project
         if project and (":" in project or "\\" in project or project.startswith("/")):
@@ -30192,6 +30200,49 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return outcome["clarification_question"]
         self._schedule_outcome_run(outcome["outcome_id"], source)
         return f"Outcome accepted: {message_text[:120]}\nStatus: RUNNING\nProgress: 0/3"
+
+    async def _handle_project_command(self, event):
+        """Small Telegram-facing project registry surface; all state is durable."""
+        from gateway.project_memory import ProjectMemoryStore
+        source = event.source
+        session_key = self._session_key_for_source(source)
+        store = ProjectMemoryStore()
+        args = event.get_command_args().strip()
+        if event.get_command() == "projects" or not args:
+            projects = await asyncio.to_thread(store.list)
+            return "\n".join(f"{p['project_name']} — {p['current_status']}" for p in projects) or "No projects registered."
+        lowered = args.casefold()
+        if lowered in {"status", "summary"}:
+            project = await asyncio.to_thread(store.selected, session_key)
+            if not project:
+                return "No project selected."
+            memory = project.get("memory", {})
+            return (f"Project: {project['project_name']}\nPhase: {memory.get('current_phase') or 'Planning'}\n"
+                    f"Current: {memory.get('current_task') or '—'}\nNext: {', '.join(json.loads(memory.get('next_actions') or '[]')) or '—'}")
+        if lowered.startswith("create "):
+            payload = args[7:].strip()
+            path_match = re.search(r'\b(?:path|workspace)\s*=\s*(?:"([^"]+)"|([^\s]+))', payload, re.I)
+            objective_match = re.search(r'\bobjective\s*=\s*(?:"([^"]+)"|(.+))$', payload, re.I)
+            name = payload[:path_match.start()].strip(" ,") if path_match else payload
+            root = (path_match.group(1) or path_match.group(2)) if path_match else None
+            objective = (objective_match.group(1) or objective_match.group(2)) if objective_match else ""
+            if not name or not root:
+                return "Usage: /project create <name> path=\"C:\\path\" [objective=\"...\"]"
+            project = await asyncio.to_thread(store.create, name, root, objective=objective)
+            await asyncio.to_thread(store.switch, session_key, name)
+            return f"Project registered: {project['project_name']}\nRoot: {project['workspace_root']}"
+        if lowered.startswith("switch "):
+            name = args[7:].strip()
+            try:
+                project = await asyncio.to_thread(store.switch, session_key, name)
+            except LookupError:
+                return "Project name is unknown or ambiguous."
+            return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
+        try:
+            project = await asyncio.to_thread(store.switch, session_key, args)
+        except LookupError:
+            return "Project name is unknown or ambiguous."
+        return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
 
     async def _handle_outcome_command(self, event):
         from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request
@@ -30393,6 +30444,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             store.fail(outcome_id, "Outcome execution interrupted")
             raise
         if result.get("status") == "COMPLETED" and store.claim_delivery(outcome_id):
+            from gateway.project_memory import ProjectMemoryStore
+            completed = store.get(outcome_id) or {}
+            if completed.get("project_root"):
+                project_store = ProjectMemoryStore()
+                project = await asyncio.to_thread(project_store.find_by_root, completed["project_root"])
+                if project:
+                    await asyncio.to_thread(
+                        project_store.update_state,
+                        project["project_id"],
+                        current_status="COMPLETED",
+                        current_phase="Completed",
+                        current_task=None,
+                        working_summary=(completed.get("completion_summary") or "Outcome completed")[:1000],
+                    )
             adapter = self._adapter_for_source(source)
             if adapter:
                 summary = result.get("completion_summary") or "all planned tasks finished."
