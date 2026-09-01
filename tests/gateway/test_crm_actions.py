@@ -1,3 +1,5 @@
+import subprocess
+from pathlib import Path
 import json
 
 import pytest
@@ -100,3 +102,34 @@ def test_owned_path_cannot_escape_bound_root(isolated_home):
                        request="Add a harmless label", source_sha="", dirty_files=[])
     with pytest.raises(PermissionError):
         store.set_owned_paths(row["action_id"], ["../outside.txt"])
+
+def test_disposable_adapter_links_outcome_devops_and_commits_scoped_artifact(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes-state"
+    sandbox = tmp_path / "AppData" / "Local" / "hermes" / "v6-1-crm-action-sandbox"
+    sandbox.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(sandbox)], check=True)
+    subprocess.run(["git", "-C", str(sandbox), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(sandbox), "config", "user.name", "Hermes Test"], check=True)
+    (sandbox / "README.md").write_text("disposable", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sandbox), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(sandbox), "commit", "-qm", "init"], check=True)
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(sandbox), "remote", "add", "origin", str(remote)], check=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for module in ("gateway.crm_actions", "gateway.project_memory", "gateway.crm_readonly", "gateway.devops", "gateway.outcome_mode"):
+        monkeypatch.setattr(f"{module}.get_hermes_home", lambda: hermes_home)
+    project = CRMReadOnly().register("Disposable CRM Action", str(sandbox))
+    row = CRMActionStore().create(
+        session_key="disposable", chat_id="c", project=project,
+        request='Create a harmless file named v6-1-test.txt containing "Hermes V6.1 controlled action test"',
+        source_sha=project["source_commit"], dirty_files=[])
+    result = CRMActionStore().execute(row["action_id"], publish=False)
+    assert result["status"] == "WAITING_FOR_APPROVAL", result.get("error_message")
+    assert result["outcome_id"].startswith("out_")
+    assert result["devops_id"].startswith("dev_")
+    assert result["branch"].startswith("feat/hermes-")
+    assert len(result["commit_sha"]) == 40
+    assert (sandbox / "v6-1-test.txt").read_text(encoding="utf-8") == "Hermes V6.1 controlled action test"
+    assert json.loads(result["owned_paths"]) == ["v6-1-test.txt"]
+    assert "publishing disabled" in result["final_result"]

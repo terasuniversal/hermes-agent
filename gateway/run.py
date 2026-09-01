@@ -30294,7 +30294,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return "CRM action is waiting for explicit approval. Use /crm action approve."
             if row["status"] not in {"READY", "BLOCKED"}:
                 return action_report(row)
-            return action_report(await asyncio.to_thread(store.update, row["action_id"], "READY", error_message="Pre-live disposable proof required before implementation"))
+            return action_report(await asyncio.to_thread(store.execute, row["action_id"], publish=False))
         try:
             project = await asyncio.to_thread(ProjectMemoryStore().selected, key)
             if not project or project.get("project_type") != "crm":

@@ -20,7 +20,7 @@ from gateway.task_router import RiskLevel, classify_task_risk, select_agent_for_
 
 ACTION_STATES = {
     "REQUESTED", "ANALYZING", "READY", "WAITING_FOR_APPROVAL", "IMPLEMENTING",
-    "VALIDATING", "DEVOPS_PREP", "PR_OPEN", "WAITING_FOR_CHECKS", "COMPLETED",
+    "VALIDATING", "DEVOPS_PREP", "COMMITTING", "PUSHING", "PR_OPEN", "WAITING_FOR_CHECKS", "COMPLETED",
     "BLOCKED", "FAILED", "CANCELLED",
 }
 
@@ -42,6 +42,10 @@ def _connect() -> sqlite3.Connection:
       outcome_id TEXT, devops_id TEXT, final_result TEXT, error_message TEXT,
       created_at REAL NOT NULL, updated_at REAL NOT NULL
     )""")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(hermes_crm_actions)")}
+    for name, definition in (("branch", "TEXT"), ("commit_sha", "TEXT"), ("pr_number", "INTEGER"), ("pr_url", "TEXT")):
+        if name not in columns:
+            conn.execute(f"ALTER TABLE hermes_crm_actions ADD COLUMN {name} {definition}")
     return conn
 
 
@@ -115,13 +119,13 @@ class CRMActionStore:
                   int(info["approval_required"]), 0, status, json.dumps(expected_files or []), "[]",
                   json.dumps(dirty_files), None, None, None, None, _now(), _now())
         with _connect() as conn:
-            conn.execute("INSERT INTO hermes_crm_actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
+            conn.execute("INSERT INTO hermes_crm_actions (action_id,session_key,chat_id,crm_project_id,project_id,root,source_sha,module,request,risk,provider,model,approval_required,approved,status,expected_files,owned_paths,initial_dirty_snapshot,outcome_id,devops_id,final_result,error_message,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", record)
         return self.get(action_id)  # type: ignore[return-value]
 
     def update(self, action_id: str, status: str, **fields: Any) -> dict[str, Any]:
         if status not in ACTION_STATES:
             raise ValueError("invalid CRM action state")
-        allowed = {"approved", "status", "owned_paths", "outcome_id", "devops_id", "final_result", "error_message", "source_sha", "initial_dirty_snapshot", "expected_files"}
+        allowed = {"approved", "status", "owned_paths", "outcome_id", "devops_id", "final_result", "error_message", "source_sha", "initial_dirty_snapshot", "expected_files", "branch", "commit_sha", "pr_number", "pr_url"}
         values = {k: (json.dumps(v) if k in {"owned_paths", "initial_dirty_snapshot", "expected_files"} and not isinstance(v, str) else v) for k, v in fields.items() if k in allowed}
         values["status"], values["updated_at"] = status, _now()
         with _connect() as conn:
@@ -161,6 +165,49 @@ class CRMActionStore:
                 raise PermissionError("owned path escapes bound repository") from exc
             normalized.append(relative)
         return self.update(action_id, row["status"], owned_paths=normalized)
+    def execute(self, action_id: str, *, publish: bool = False) -> dict[str, Any]:
+        """Drive the bounded V3 Outcome/V4 DevOps disposable path once."""
+        row = self.revalidate(action_id)
+        if row["status"] in {"BLOCKED", "CANCELLED", "FAILED", "COMPLETED"}:
+            return row
+        if row["approval_required"] and not row["approved"]:
+            return self.update(action_id, "WAITING_FOR_APPROVAL")
+        from gateway.devops import DevOpsEngine, DevOpsStore, preflight, safe_branch_name
+        from gateway.outcome_mode import OutcomeStore
+        try:
+            root = row["root"]
+            allowed = str(Path.home() / "AppData" / "Local" / "hermes" / "v6-1-crm-action-sandbox").casefold()
+            if str(Path(root)).casefold() != allowed:
+                return self.update(action_id, "BLOCKED", error_message="Pre-live execution is restricted to the disposable CRM action sandbox")
+            pf = preflight(root)
+            outcome_store = OutcomeStore()
+            if not row.get("outcome_id"):
+                outcome = outcome_store.create(session_key=row["session_key"], chat_id=row["chat_id"], thread_id="", user_id="hermes-crm-action", request=row["request"], project_name=row["crm_project_id"], project_root=root, repository=pf.remote, provider=row["provider"], model=row["model"], project_id=row["project_id"], project_context={"crm_action_id": row["action_id"], "module": row["module"]})
+                row = self.update(action_id, row["status"], outcome_id=outcome["outcome_id"])
+            devops_store = DevOpsStore()
+            if not row.get("devops_id"):
+                devops = devops_store.create(session_key=row["session_key"], chat_id=row["chat_id"], project_name=row["crm_project_id"], repository_root=root, remote="origin", base_branch=pf.branch, working_branch=safe_branch_name(row["request"]), request=row["request"])
+                row = self.update(action_id, "DEVOPS_PREP", devops_id=devops["outcome_id"])
+            engine = DevOpsEngine(devops_store)
+            engine.bind_and_preflight(row["devops_id"])
+            engine.create_or_resume_branch(row["devops_id"])
+            self.update(action_id, "IMPLEMENTING")
+            owned = engine.implement(row["devops_id"])
+            self.set_owned_paths(action_id, list(owned))
+            self.update(action_id, "VALIDATING")
+            engine.validate_artifact_change(row["devops_id"])
+            devops = devops_store.get(row["devops_id"])
+            sha = engine.commit_owned(row["devops_id"], owned, "feat: apply controlled CRM action")
+            row = self.update(action_id, "PUSHING", branch=devops["working_branch"], commit_sha=sha)
+            if not publish:
+                return self.update(action_id, "WAITING_FOR_APPROVAL", final_result="Disposable implementation validated and committed; publishing disabled in pre-live mode")
+            engine.push(row["devops_id"])
+            pr = engine.open_pr(row["devops_id"], title=f"CRM action: {row['module']}", body=f"Controlled CRM action {row['action_id']}")
+            row = self.update(action_id, "PR_OPEN", pr_number=pr.get("number"), pr_url=pr.get("url"))
+            checks = engine.inspect_checks(row["devops_id"])
+            return self.update(action_id, "WAITING_FOR_APPROVAL" if checks.get("status") == "NO_CHECKS_REQUIRED" else "WAITING_FOR_CHECKS")
+        except (OSError, RuntimeError, ValueError, LookupError) as exc:
+            return self.update(action_id, "BLOCKED", error_message=str(exc))
     def approve(self, action_id: str) -> dict[str, Any]:
         row = self.get(action_id)
         if not row:
@@ -179,8 +226,20 @@ class CRMActionStore:
 def action_report(row: Optional[dict[str, Any]]) -> str:
     if not row:
         return "No active CRM action. Use /crm action <request>."
-    return "\n".join(("CRM Action", f"ID: {row['action_id']}", f"Module: {row['module']}", f"Risk: {row['risk'].upper()}",
-                       f"Route: {row['provider']} / {row['model']}", f"Project: {row['crm_project_id']}",
-                       f"Root: {row['root']}", f"Source: {row.get('source_sha') or 'unknown'}", f"Status: {row['status']}",
-                       f"Owned files: {len(json.loads(row.get('owned_paths') or '[]'))}", "Mutation scope: controlled code workflow",
-                       f"DB apply: {'No' if row['risk'] == 'critical' else 'Not applicable'}", "Deploy: No"))
+    lines = [
+        "CRM Action",
+        f"ID: {row['action_id']}",
+        f"Project: {row['crm_project_id']}",
+        f"Module: {row['module']}",
+        f"Risk: {row['risk'].upper()}",
+        f"Route: {row['provider']} / {row['model']}",
+        f"Status: {row['status']}",
+        f"Outcome: {row.get('outcome_id') or 'pending'}",
+        f"DevOps: {row.get('devops_id') or 'pending'}",
+        f"Branch: {row.get('branch') or 'pending'}",
+        f"Commit: {row.get('commit_sha') or 'pending'}",
+        f"PR: {row.get('pr_url') or 'pending'}",
+        f"DB apply: {'No' if row['risk'] == 'critical' else 'Not applicable'}",
+        "Deploy: No",
+    ]
+    return "\n".join(lines)
