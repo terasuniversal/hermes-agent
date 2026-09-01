@@ -24,9 +24,11 @@ def test_routes_and_safety_classification():
     high = classify_crm_action("Update Staff RBAC permissions")
     critical = classify_crm_action("Prepare a production database migration")
     assert (low["provider"], low["model"], low["approval_required"]) == ("openai-codex", "gpt-5.6-luna", False)
+    assert low["module"] == "General" and low["db_apply"] == "No"
     assert medium["risk"] == "medium"
     assert (high["provider"], high["model"], high["approval_required"]) == ("anthropic", "claude-sonnet-5", True)
     assert critical["risk"] == "critical" and critical["db_apply"] == "No"
+    assert critical["mode"] == "EDIT_ONLY_NO_APPLY"
 
 
 def test_sales_policy_conflict_is_rejected(isolated_home):
@@ -133,3 +135,13 @@ def test_disposable_adapter_links_outcome_devops_and_commits_scoped_artifact(tmp
     assert (sandbox / "v6-1-test.txt").read_text(encoding="utf-8") == "Hermes V6.1 controlled action test"
     assert json.loads(result["owned_paths"]) == ["v6-1-test.txt"]
     assert "publishing disabled" in result["final_result"]
+
+def test_known_module_labels_and_status_formatter_fields():
+    sales = classify_crm_action("Fix Sales lead validation")
+    staff = classify_crm_action("Update Staff RBAC permissions")
+    assert sales["module"] == "Sales"
+    assert staff["module"] == "Staff User Management" and staff["db_apply"] == "No"
+    rendered = action_report({"action_id": "a", "crm_project_id": "Disposable CRM Action", "module": "General", "risk": "low", "provider": "openai-codex", "model": "gpt-5.6-luna", "status": "WAITING_FOR_APPROVAL"})
+    assert "Module: General" in rendered and "DB apply: No" in rendered
+    critical = action_report({"action_id": "a", "crm_project_id": "TERAS CRM", "module": "General", "risk": "critical", "provider": "anthropic", "model": "claude-sonnet-5", "status": "WAITING_FOR_APPROVAL"})
+    assert "DB apply: No" in critical and "Mode: EDIT_ONLY_NO_APPLY" in critical

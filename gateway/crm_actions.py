@@ -56,7 +56,7 @@ def infer_module(request: str) -> str:
             return name.title()
     if any(word in text for word in ("staff", "rbac", "permission", "authentication", "auth")):
         return "Staff User Management"
-    return "CRM"
+    return "General"
 
 
 def sales_policy_conflict(request: str) -> bool:
@@ -82,7 +82,8 @@ def classify_crm_action(request: str, module: Optional[str] = None) -> dict[str,
         "module": module or infer_module(text), "risk": risk.value,
         "provider": route.provider, "model": route.model,
         "approval_required": requires_approval(risk),
-        "db_apply": "No" if risk == RiskLevel.CRITICAL else "Not applicable",
+        "db_apply": "No",
+        "mode": "EDIT_ONLY_NO_APPLY" if risk == RiskLevel.CRITICAL else None,
         "sales_policy_conflict": sales_policy_conflict(text),
     }
 
@@ -239,7 +240,8 @@ def action_report(row: Optional[dict[str, Any]]) -> str:
         f"Branch: {row.get('branch') or 'pending'}",
         f"Commit: {row.get('commit_sha') or 'pending'}",
         f"PR: {row.get('pr_url') or 'pending'}",
-        f"DB apply: {'No' if row['risk'] == 'critical' else 'Not applicable'}",
+        "DB apply: No",
+        *(["Mode: EDIT_ONLY_NO_APPLY"] if row["risk"] == "critical" else []),
         "Deploy: No",
     ]
     return "\n".join(lines)
