@@ -135,6 +135,9 @@ def test_disposable_adapter_links_outcome_devops_and_commits_scoped_artifact(tmp
     assert (sandbox / "v6-1-test.txt").read_text(encoding="utf-8") == "Hermes V6.1 controlled action test"
     assert json.loads(result["owned_paths"]) == ["v6-1-test.txt"]
     assert "publishing disabled" in result["final_result"]
+    memory = ProjectMemoryStore().get(project["project_id"])["memory"]
+    assert memory["current_phase"] == "CRM action"
+    assert "merge approval required" in json.loads(memory["next_actions"])[0]
 
 def test_known_module_labels_and_status_formatter_fields():
     sales = classify_crm_action("Fix Sales lead validation")

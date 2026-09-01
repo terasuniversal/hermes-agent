@@ -200,6 +200,10 @@ class CRMActionStore:
             devops = devops_store.get(row["devops_id"])
             sha = engine.commit_owned(row["devops_id"], owned, "feat: apply controlled CRM action")
             row = self.update(action_id, "PUSHING", branch=devops["working_branch"], commit_sha=sha)
+            from gateway.project_memory import ProjectMemoryStore
+            memory = ProjectMemoryStore()
+            memory.update_state(row["project_id"], current_status="Controlled CRM action committed", current_phase="CRM action", current_task=row["request"], next_actions=["Review controlled change; merge approval required; deploy remains separate"], working_summary="Validated controlled CRM action committed")
+            memory.add_milestone(row["project_id"], "Controlled CRM action validated", "Disposable controlled action validated and committed", source_outcome_id=row.get("outcome_id"))
             if not publish:
                 return self.update(action_id, "WAITING_FOR_APPROVAL", final_result="Disposable implementation validated and committed; publishing disabled in pre-live mode")
             engine.push(row["devops_id"])
