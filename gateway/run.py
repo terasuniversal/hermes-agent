@@ -30265,6 +30265,53 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return "Project name is unknown or ambiguous."
         return f"Project: {project['project_name']}\nRoot: {project['workspace_root']}"
 
+    async def _handle_crm_action_command(self, event, args: str, key: str) -> str:
+        """Plan or control one explicit CRM action; never implicit from audit/status."""
+        from gateway.crm_actions import CRMActionStore, action_report
+        from gateway.crm_readonly import CRMReadOnly
+        from gateway.project_memory import ProjectMemoryStore
+        store = getattr(self, "_crm_action_store", None) or CRMActionStore()
+        self._crm_action_store = store
+        sub = args.strip()
+        if not sub:
+            return "Usage: /crm action <request>|status|approve|cancel|resume"
+        lowered = sub.casefold()
+        row = await asyncio.to_thread(store.active, key)
+        if lowered == "status":
+            return action_report(row)
+        if lowered in {"approve", "cancel"}:
+            if not row:
+                return "No active CRM action. Use /crm action <request>."
+            try:
+                row = await asyncio.to_thread(store.approve if lowered == "approve" else store.cancel, row["action_id"])
+            except (LookupError, ValueError) as exc:
+                return f"CRM action blocked: {exc}"
+            return action_report(row)
+        if lowered == "resume":
+            if not row:
+                return "No active CRM action. Use /crm action <request>."
+            if row["status"] == "WAITING_FOR_APPROVAL":
+                return "CRM action is waiting for explicit approval. Use /crm action approve."
+            if row["status"] not in {"READY", "BLOCKED"}:
+                return action_report(row)
+            return action_report(await asyncio.to_thread(store.execute, row["action_id"], publish=False))
+        try:
+            project = await asyncio.to_thread(ProjectMemoryStore().selected, key)
+            if not project or project.get("project_type") != "crm":
+                return "CRM action blocked: select a registered CRM project first."
+            crm = CRMReadOnly()
+            audit = await asyncio.to_thread(crm.audit, project["project_id"], None)
+            current_sha = audit.get("source_commit") or project.get("source_commit") or ""
+            dirty = []
+            try:
+                from gateway.devops import preflight
+                dirty = list((await asyncio.to_thread(preflight, project.get("repository_root") or project["workspace_root"])).dirty_files)
+            except (FileNotFoundError, ValueError, RuntimeError):
+                pass
+            row = await asyncio.to_thread(store.create, session_key=key, chat_id=str(getattr(event, "chat_id", "")), project=project, request=sub, source_sha=current_sha, dirty_files=dirty)
+        except (FileNotFoundError, LookupError, ValueError, PermissionError) as exc:
+            return f"CRM action blocked: {exc}"
+        return action_report(row)
     async def _handle_crm_command(self, event):
         from gateway.crm_readonly import CRMReadOnly, format_report
         source = event.source
@@ -30272,6 +30319,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         crm = CRMReadOnly()
         args = event.get_command_args().strip()
         lowered = args.casefold()
+        if lowered == "action" or lowered.startswith("action "):
+            return await self._handle_crm_action_command(event, args[6:].strip(), key)
         if lowered.startswith(("create ", "update ", "delete ", "migrate ", "write ", "deploy ", "merge ", "fix ", "apply ", "schema ", "role ", "commit ")):
             return crm.mutation_message()
         if lowered.startswith("register "):
@@ -30305,7 +30354,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             except (FileNotFoundError, LookupError) as exc:
                 return f"CRM blocked: {exc}"
             return format_report(report, title=f"{args[6:].strip()} audit")
-        return "Usage: /crm [status|modules|blockers|roadmap|audit <module>]"
+        return "Usage: /crm [status|modules|blockers|roadmap|audit <module>|action <request>]"
 
     async def _handle_outcome_command(self, event):
         from gateway.outcome_mode import OutcomeEngine, OutcomeStore, execute_simple_files, is_simple_outcome_request
