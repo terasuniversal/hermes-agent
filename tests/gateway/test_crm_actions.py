@@ -145,3 +145,9 @@ def test_known_module_labels_and_status_formatter_fields():
     assert "Module: General" in rendered and "DB apply: No" in rendered
     critical = action_report({"action_id": "a", "crm_project_id": "TERAS CRM", "module": "General", "risk": "critical", "provider": "anthropic", "model": "claude-sonnet-5", "status": "WAITING_FOR_APPROVAL"})
     assert "DB apply: No" in critical and "Mode: EDIT_ONLY_NO_APPLY" in critical
+
+def test_blocked_report_shows_reason_and_project_name():
+    rendered = action_report({"action_id": "a", "project_id": "project-id", "project_name": "Disposable CRM Action", "crm_project_id": "project-id", "module": "General", "risk": "low", "provider": "openai-codex", "model": "gpt-5.6-luna", "status": "BLOCKED", "error_message": "Pre-live execution is restricted to the disposable CRM action sandbox"})
+    assert "Project: Disposable CRM Action" in rendered
+    assert "Status: BLOCKED" in rendered
+    assert "Reason: Pre-live execution is restricted to the disposable CRM action sandbox" in rendered

@@ -227,10 +227,18 @@ class CRMActionStore:
 def action_report(row: Optional[dict[str, Any]]) -> str:
     if not row:
         return "No active CRM action. Use /crm action <request>."
+    project_name = row.get("project_name")
+    if not project_name:
+        try:
+            from gateway.project_memory import ProjectMemoryStore
+            project = ProjectMemoryStore().get(row.get("project_id") or row.get("crm_project_id"))
+            project_name = project.get("project_name") if project else None
+        except (OSError, sqlite3.Error):
+            project_name = None
     lines = [
         "CRM Action",
         f"ID: {row['action_id']}",
-        f"Project: {row['crm_project_id']}",
+        f"Project: {project_name or row['crm_project_id']}",
         f"Module: {row['module']}",
         f"Risk: {row['risk'].upper()}",
         f"Route: {row['provider']} / {row['model']}",
@@ -240,6 +248,7 @@ def action_report(row: Optional[dict[str, Any]]) -> str:
         f"Branch: {row.get('branch') or 'pending'}",
         f"Commit: {row.get('commit_sha') or 'pending'}",
         f"PR: {row.get('pr_url') or 'pending'}",
+        *([f"Reason: {row['error_message']}"] if row.get("status") == "BLOCKED" and row.get("error_message") else []),
         "DB apply: No",
         *(["Mode: EDIT_ONLY_NO_APPLY"] if row["risk"] == "critical" else []),
         "Deploy: No",
